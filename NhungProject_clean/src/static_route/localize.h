@@ -63,12 +63,16 @@ struct StartBeams {
             const RangeSensors::Reading &r = RangeSensors::get(i);
             if (r.at == seen[i]) continue;
             seen[i] = r.at;
-            if (r.mm == RangeSensors::NoTarget || r.mm > tune.detectMm) continue;
-            sum[i] += r.mm;
+            if (r.mm == RangeSensors::NoTarget) continue;
+            const float mm = rangeMm(i, r.mm);
+            if (mm > tune.detectMm) continue;
+            sum[i] += mm;
             if (++n[i] >= 32) { sum[i] *= 0.5f; n[i] = 16; }  // keep the average recent
         }
     }
 } startBeams;
+// pose: what the beams found (also when FAR: logged so the hand-placement error is visible).
+// The run starts from the nominal StartPose when status is FAR.
 struct StartFix { Pose pose; float rms; uint8_t used; const char *status; };
 constexpr float StartSigmaRange = 6, StartSigmaXY = 40, StartSigmaH = 8*Rad;
 // Signed distance from point q to the nearest fixed box (inside < 0) and its unit normal.
@@ -151,7 +155,7 @@ StartFix fitStart() {
     const bool far = fabsf(p.x-StartPose.x) > StaticMap::START_SEARCH_MM || fabsf(p.y-StartPose.y) > StaticMap::START_SEARCH_MM
                      || fabsf(wrap(p.h-StartPose.h)) > StaticMap::START_SEARCH_DEG*Rad || f.rms > 25;
     f.status = far ? "FAR" : "OK";
-    if (!far) f.pose = p;
+    f.pose = p;
     return f;
 }
 void logStartFix(const char *tag, const StartFix &f) {
@@ -164,12 +168,16 @@ void logStartFix(const char *tag, const StartFix &f) {
 
 // ---- 2. Corrections while running ----
 struct RangeFix { uint16_t count; float dx, dy, total; uint32_t logAt; } rangeFix{};
-// p: pose when the beam was sampled. Returns the correction applied (0 if rejected).
-float fixFromBeam(const Pose &p, unsigned i, float mm, uint8_t seenId) {
+// p: pose when the beam was sampled, mm: offset-corrected reading. residual (if given) gets
+// reading - predicted range, NAN when the beam does not usably hit that fixed box. The pose
+// is corrected only when apply (RANGE_FIX). Returns the correction applied (0 if none).
+float fixFromBeam(const Pose &p, unsigned i, float mm, uint8_t seenId, bool apply, float *residual) {
     float t, J[3]; int8_t box;
+    if (residual) *residual = NAN;
     if (!expectBeam(p, i, t, J, &box) || StaticMap::FIXED_OBSTACLES[box].id != seenId) return 0;
     const float e = mm - t;
-    if (fabsf(e) > 30) return 0;                        // wrong box / grazing hit / noise
+    if (residual) *residual = e;
+    if (!apply || fabsf(e) > 30) return 0;              // wrong box / grazing hit / noise
     // Scalar Kalman update, diagonal covariance from the odometry error bounds.
     constexpr float R = 10.0f;                          // one raw VL53 sample, mm
     const float P[3] = {positionError*positionError, positionError*positionError, headingError*headingError};
@@ -195,4 +203,50 @@ void logRangeFix(uint32_t now) {
              Decimal(rangeFix.dx).text, Decimal(rangeFix.dy).text);
     tx.push(line);
     rangeFix.count = 0; rangeFix.dx = rangeFix.dy = 0;
+}
+
+// ---- 3. Floor echoes ----
+// A VL53L0X sees a ~25 deg cone. Tilted down (loose mounts wobble), the cone reaches the
+// floor and the sensor reports that range instead of the boxes behind it. While the car
+// waits at START each averaged beam that is short (<= FLOOR_MAX_MM) and not explained by a
+// fixed box is taken as that sensor's floor range. During the run readings within
+// FLOOR_MARGIN of it (or beyond it, up to FLOOR_MAX_MM) are dropped, and the floor range
+// follows the wobble slowly. Anything clearly nearer than the floor is still an object.
+// The floor hides what lies behind it: such a sensor sees objects only inside its floor
+// range. #FLOOR,f0,f1,f2,f3 (mm, 0 = no floor seen) is printed at START.
+float floorMm[RangeSensors::Count]{};
+void learnFloor(const Pose &p) {
+    for (unsigned i = 0; i < RangeSensors::Count; ++i) {
+        floorMm[i] = 0;
+        if (startBeams.n[i] < 6) continue;
+        const float m = startBeams.sum[i]/startBeams.n[i];
+        float t, J[3];
+        const bool box = expectBeam(p, i, t, J) && fabsf(m - t) <= 25;
+        if (m <= tune.floorMaxMm && !box) floorMm[i] = m;
+    }
+}
+bool floorEcho(unsigned i, float mm) {
+    float &f = floorMm[i];
+    if (f <= 0 || mm > tune.floorMaxMm || mm < f - tune.floorMarginMm) return false;
+    f += 0.03f*(mm - f);
+    return true;
+}
+void logFloor() {
+    char line[64];
+    snprintf(line, sizeof(line), "#FLOOR,%d,%d,%d,%d\r\n", int(floorMm[0]), int(floorMm[1]),
+             int(floorMm[2]), int(floorMm[3]));
+    tx.push(line);
+}
+
+// ---- 4. Stuck readings ----
+// A real VL53L0X reading jitters by a few mm. The car's J10/J11 sometimes report exactly
+// 257 mm for whole runs, at START and on the move alike (logs 28/11): not a distance. From the
+// 3rd identical reading in a row (no-target samples in between do not count) it is dropped
+// until the value changes. A real object is still seen: its first readings pass, and its
+// range changes as the car moves.
+struct StuckReadings { uint16_t last[RangeSensors::Count]{}; uint8_t repeats[RangeSensors::Count]{}; } stuck;
+bool stuckReading(unsigned i, uint16_t raw) {
+    if (raw == stuck.last[i]) { if (stuck.repeats[i] < 255) ++stuck.repeats[i]; }
+    else { stuck.last[i] = raw; stuck.repeats[i] = 1; }
+    return stuck.repeats[i] >= 3;
 }

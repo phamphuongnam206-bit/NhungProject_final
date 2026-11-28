@@ -1,3 +1,4 @@
 .pio/
 .cache/
 *.exe
+.vscode/c_cpp_properties.json

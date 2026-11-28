@@ -17,6 +17,12 @@ struct Reading {
     uint32_t at;
     uint16_t errors;
 };
+// Last raw result of each sensor, valid or not (device range status 0..15, 11 = valid; raw mm),
+// for tools/sensors_stlink.py: shows WHY a sensor gives no distance (4 = no target in view,
+// 7 = sigma / weak signal, 10 = closer than its minimum, e.g. it sees the car itself).
+// volatile + used: read only by the ST-LINK tool, so LTO must not drop them.
+__attribute__((used)) volatile uint8_t lastStatus[Count] = {0xFF, 0xFF, 0xFF, 0xFF};
+__attribute__((used)) volatile uint16_t lastRawMm[Count] = {0, 0, 0, 0};
 namespace {
 Reading readings[Count] = {
     {NoTarget, 0, 0}, {NoTarget, 0, 0},
@@ -134,14 +140,19 @@ inline void poll(uint32_t nowMs) {
         return;
     }
     if (phases[i] == 1) {
-        uint8_t raw[12];
-        if (!readRegisters(i, VL53L0X::RESULT_RANGE_STATUS, raw, 12)) {
+        // Status byte and the 2 range bytes read separately, like the Pololu library
+        // (readRangeContinuousMillimeters reads RESULT_RANGE_STATUS + 10): the 12-byte burst
+        // from RESULT_RANGE_STATUS returned 0 mm (or 256 / 257) with a valid status on this car.
+        uint8_t statusByte = 0, range[2] = {0, 0};
+        if (!readRegisters(i, VL53L0X::RESULT_RANGE_STATUS, &statusByte, 1) ||
+            !readRegisters(i, VL53L0X::RESULT_RANGE_STATUS + 10, range, 2)) {
             noteError(i);
             phases[i] = 0;
             return;
         }
-        const uint8_t status = static_cast<uint8_t>((raw[0] >> 3) & 0x0F);
-        const uint16_t mm = static_cast<uint16_t>(raw[10]) << 8 | raw[11];
+        const uint8_t status = static_cast<uint8_t>((statusByte >> 3) & 0x0F);
+        const uint16_t mm = static_cast<uint16_t>(range[0]) << 8 | range[1];
+        lastStatus[i] = status; lastRawMm[i] = mm;
         pendingMm[i] = (status == 11 && mm != 0 && mm <= MaxUsefulMm)
                            ? mm : NoTarget;
         pendingAt[i] = nowMs;

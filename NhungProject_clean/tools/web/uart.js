@@ -8,7 +8,7 @@ const num = v => { const x = parseFloat(v); return Number.isFinite(x) ? x : NaN;
 
 function newRun(n) {
     return {number: n, params: {}, path: [], samples: [], events: [], obstacles: [], avoids: [],
-            fails: [], meta: {}, end: null, simulated: false, columns: null};
+            fails: [], hits: [], beamFit: [], fromFlash: false, meta: {}, end: null, simulated: false, columns: null};
 }
 // Feed lines one at a time; `onUpdate(kind, data)` is called for things a UI shows live.
 class LineParser {
@@ -29,19 +29,92 @@ class LineParser {
         if (tag === '#SOURCE') { this.nextSimulated = (f[1] || '') === 'HOST_SIMULATION'; return; }
         if (tag === '#ROUTE_STARTED') {
             this.run = newRun(parseInt(f[1], 10) || this.runs.length+1);
+            this.run.params = Object.fromEntries(Object.values(this.params).map(p => [p.name, p.value]));
             this.run.simulated = this.nextSimulated; this.nextSimulated = false;
             this.runs.push(this.run); this.lastT = 0;
             this.onUpdate('run', this.run);
             return;
         }
+        if (tag === '#MAP_BEGIN') {
+            this.run = newRun(num(f[1]));
+            this.run.fromFlash = true;
+            this.runs.push(this.run); this.lastT = 0;
+            this.onUpdate('mapbegin', this.run);
+            return;
+        }
+        if (tag === '#MAP_EMPTY') { this.onUpdate('mapempty'); return; }
+        if (tag === '#MAP_SAVED') { this.onUpdate('mapsaved', {points: num(f[1]), ok: f[2] === 'OK'}); return; }
+        if (tag === '#SENSORS') {
+            if (f.length !== 9) return;
+            const [left, right, rawZ, correctedZ, ...ranges] = f.slice(1).map(num);
+            this.onUpdate('sensors', {left, right, rawZ, correctedZ, ranges});
+            return;
+        }
+        if (tag === '#RANGE') { this.onUpdate('range', f.slice(1, 5).map(num)); return; }
         if (tag === 'TIME_MS') { this.columns = f.map(s => s.trim()); return; }
         if (/^\d+$/.test(tag)) { this.sample(f); return; }
         if (!tag.startsWith('#')) { this.onUpdate('text', line); return; }
         const r = this.current();
         switch (tag) {
+        case '#BEAM_FIT': {
+            const [i, n, mean, rms] = f.slice(1).map(num);
+            if (Number.isInteger(i) && i >= 0 && i < 4) r.beamFit[i] = {n, mean, rms};
+            return;
+        }
+        case '#MAP_PARAM': r.params[f[1]] = num(f[2]); return;
+        case '#MAP_PT': {
+            if (f.length !== 9 && f.length !== 18) return;
+            const [t, x, y, yaw, ...ranges] = f.slice(1, 9).map(num);
+            if (![t, x, y, yaw].every(Number.isFinite)) return;
+            const s = {t, x, y, h: yaw*Rad, r: ranges, phase: '', node: NaN, v: NaN, spdL: NaN, spdR: NaN,
+                       angleErr: NaN, cross: NaN, tl: NaN, tr: NaN, pwmL: NaN, pwmR: NaN,
+                       al: NaN, ar: NaN, s: NaN, off: NaN};
+            if (f.length === 18) {
+                const [pwmL, pwmR, al, ar, tl, tr, cross] = f.slice(9, 16).map(num);
+                Object.assign(s, {pwmL, pwmR, al, ar, tl, tr, cross, phase: f[16], node: num(f[17])});
+            }
+            r.samples.push(s); this.lastT = t; this.onUpdate('sample', s);
+            return;
+        }
+        case '#MAP_OBS': {
+            const o = {t: 0, id: num(f[1]), kind: f[2], x: num(f[3]), y: num(f[4]), s: -1, lat: 0};
+            r.obstacles.push(o); r.events.push(Object.assign({type: 'OBSTACLE'}, o));
+            return;
+        }
+        case '#MAP_HIT': case '#HIT': {
+            if (f.length !== 20) return;
+            const [n, t] = f.slice(1, 3).map(num);
+            const [x, y, yaw, v, cross] = f.slice(4, 9).map(num);
+            const [node, box, gap] = f.slice(10, 13).map(num);
+            if (![n, t, x, y, yaw].every(Number.isFinite)) return;
+            const hit = {n, t, kinds: f[3], x, y, h: yaw*Rad, v, cross, phase: f[9],
+                         node, box, gap, sensors: f[13], wheels: f[14], bump: num(f[15])/100,
+                         r: f.slice(16).map(num)};
+            const event = {type: 'HIT', ...hit};
+            r.hits.push(hit); r.events.push(event); this.onUpdate('event', event);
+            return;
+        }
+        case '#MAP_WARN':
+            if (f.length === 2 && f[1]) (r.meta.WARN ??= []).push(f[1]);
+            return;
+        case '#MAP_ACCEL':
+            if (f.length === 2 && Number.isFinite(num(f[1]))) r.meta.ACCEL_PEAK_G = num(f[1])/100;
+            return;
+        case '#MAP_RESULT': {
+            const [TOTAL_TIME_MS, TOTAL_DISTANCE_MM, GOAL_ERROR_MM, MAX_CROSS_TRACK_ERROR_MM, FINAL_YAW_DEG] = f.slice(2).map(num);
+            Object.assign(r.meta, {STOP_REASON: f[1], TOTAL_TIME_MS, TOTAL_DISTANCE_MM, GOAL_ERROR_MM,
+                                   MAX_CROSS_TRACK_ERROR_MM, FINAL_YAW_DEG});
+            r.end = 'MAP';
+            return;
+        }
+        case '#MAP_END': this.onUpdate('map', r); return;
         case '#PARAM': {
             const p = {name: f[1], value: num(f[2]), lo: num(f[3]), hi: num(f[4])};
-            if (p.name && Number.isFinite(p.value)) { this.params[p.name] = p; r.params[p.name] = p.value; this.onUpdate('param', p); }
+            if (p.name && Number.isFinite(p.value)) {
+                this.params[p.name] = p;
+                if (!r.end && !r.fromFlash) r.params[p.name] = p.value;
+                this.onUpdate('param', p);
+            }
             return;
         }
         case '#PATH_SEG': {
@@ -95,6 +168,14 @@ class LineParser {
             this.onUpdate('place', p);
             return;
         }
+        case '#FLOOR': {
+            const floor = f.slice(1).map(num);
+            if (floor.length === 4 && floor.every(Number.isFinite)) {
+                r.meta.FLOOR = floor;
+                this.onUpdate('floor', floor);
+            }
+            return;
+        }
         case '#POSE_FIX': this.onUpdate('posefix', {n: num(f[1]), dx: num(f[2]), dy: num(f[3])}); return;
         case '#STATE': this.state = {state: f[1], reason: f[2]}; this.onUpdate('state', this.state); return;
         case '#PONG': this.state = Object.assign({}, this.state, {state: f[1]}); this.onUpdate('state', this.state); return;
@@ -137,7 +218,8 @@ class LineParser {
 function parseText(text) {
     const p = new LineParser();
     for (const line of String(text).split(/\n/)) p.push(line);
-    return {runs: p.runs.filter(r => r.samples.length || r.path.length), params: p.params};
+    return {runs: p.runs.filter(r => r.samples.length || r.path.length || r.hits.length ||
+                                  r.meta.WARN?.length || Number.isFinite(r.meta.ACCEL_PEAK_G)), params: p.params};
 }
 const api = {LineParser, parseText};
 if (typeof module !== 'undefined' && module.exports) module.exports = api;

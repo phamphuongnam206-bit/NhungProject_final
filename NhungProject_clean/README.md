@@ -6,15 +6,38 @@
 3. Nhấn Ctrl+Shift+B, chọn *Nap code* để build và nạp ST-LINK, hoặc *Doc Serial* để chọn cổng UART (ví dụ COM4) và mở Serial. Chọn file firmware đúng trước khi gọi task. Chỉ build: `pio run -e test_static_route`, hoặc gõ `/kiem-tra` trong Claude Code.
 4. Chương trình test lộ trình chờ SW1 sau hiệu chuẩn gyro. Thử trên sàn trống, đặt đúng START và hướng 90°, sẵn sàng ngắt nguồn. Không kê bánh khi chạy lộ trình vì có kiểm tra trượt bánh. Các bài test encoder/PI riêng thì kê xe để xác nhận chiều.
 
+## TẠM THỜI: tắt START_FIX, bấm SW1 là chạy
+`platformio.ini` (`[env:test_static_route]`, cả bản `_bt`) đang có `-DSTATIC_ROUTE_START_FIX=0.0f`:
+- Xe luôn coi như đặt đúng START (300, −65), hướng 90°: đặt xe chuẩn bằng tay (mũi chạm vạch, giữa vạch).
+- **Bấm SW1 là chạy ngay.** Bấm lúc xe còn đang hiệu chuẩn gyro (~2 s đầu sau khi bật nguồn) cũng được: xe nhớ lần bấm và chạy ngay khi hiệu chuẩn xong.
+- Bấm SW1 khi đang chạy = dừng. Bấm lại ngay sau khi dừng: xe ghi map lượt vừa rồi vào flash (~0,6 s) rồi mới chạy lượt mới, map không bị mất.
+- Muốn bật lại START_FIX: xóa dòng đó. Muốn tự chạy không cần SW1: thêm `-DSTATIC_ROUTE_AUTO_START_MS=1500`.
+- Cũng tạm tắt dừng khi kẹt bánh: `-DSTATIC_ROUTE_STALL_STOP=0.0f` (hoặc `$SET,STALL_STOP,0/1` lúc chạy). Bánh không quay / quay ngược không còn làm xe dừng `WHEEL_L/R_STALL_DIR`; xe đứng yên quá 4,5 s vẫn dừng `NO_TRACK_PROGRESS`. Xóa dòng đó để bật lại.
+- Cũng tạm bật **ưu tiên về đích**: `-DSTATIC_ROUTE_GOAL_FIRST=1`. Các lỗi kiểm tra / né vật (`NO_AVOID_PATH`, `OBSTACLE_TOO_CLOSE`, `OBSTACLE_STOP`, `OFF_PATH`, `RANGE_STALE`, `OBSTACLE_MAP_FULL`, `WHEEL_SLIP`, `GYRO_ENCODER_DISAGREE`, `NO_TRACK_PROGRESS`, `TURN_NO_PROGRESS`, lỡ GOAL) chỉ báo `#WARN,<lý do>` một lần mỗi lượt, xe vẫn chạy tới GOAL. Vẫn dừng khi: SW1 / `$STOP`, lỗi MPU / encoder, `CONTROL_TIMEOUT`. Xe có thể đâm vào hộp thật mà nó không né được, và nếu kẹt thì vẫn đẩy (motor/TB6612 nóng: bấm SW1). Xóa dòng đó để bật lại.
+- Tốc độ: `-DSTATIC_ROUTE_CRUISE_CPS=700.0f` (cao nhất đã kiểm tra trong mô phỏng). Bộ điều khiển bánh không còn giới hạn điện áp: PWM tới 255, phần bù tải sàn (tích phân) tới 180, bánh đang đứng thì phần bù tăng ít nhất 80 PWM/s (kịch bản `floor-load`: tải 30/45 PWM, bánh phải yếu 15 %, vẫn về đích trong 23,5 s).
+
+## Sau mỗi lượt chạy: đọc map, xem chỗ chậm / lắc / va và vì sao
+
+Xe tự lưu lượt chạy cuối vào flash (map v2): mỗi điểm có vị trí, 4 cảm biến, PWM + tốc độ thật + tốc độ yêu cầu của từng bánh, độ lệch đường, pha và đoạn đang chạy; tối đa 8 lần **va chạm / suýt va** (`src/static_route/hits.h`: cảm biến thẳng thấy vật < 9 cm, gia tốc kế bắt va đập, bánh bị chặn, trượt, bị xoay lệch, đứng yên 4,5 s), các cảnh báo đáng lẽ đã dừng xe, và cú va đập lớn nhất (`#MAP_ACCEL`, dùng để chỉnh ngưỡng `BumpG`). Đọc ra không cần UART / Bluetooth:
+
+```bash
+~/.platformio/penv/bin/python tools/read_map_stlink.py   # cắm ST-LINK (xe không bị reset)
+~/.platformio/penv/bin/python tools/read_map.py          # hoặc qua dây USB–UART
+python3 tools/map_report.py logs/map-....txt             # phân tích lại một file map / log cũ
+```
+
+Map được lưu vào `logs/map-<ngày-giờ>.txt`, chép vào clipboard, rồi `tools/map_report.py` in bảng từng đoạn (thời gian, tốc độ trung bình, lệch đường, lắc qua lại, PWM tối đa, % thời gian bánh hết PWM / không theo kịp), chỗ chậm và vì sao (kế hoạch giảm tốc, motor hết lực hay bánh chưa kịp), từng lần va và vì sao (hộp gần nhất, độ lệch, cảm biến), gợi ý lệnh `$SET,...` và ghi tất cả vào **`LICH_SU_CHAY.md`** (mỗi lượt một lần). Web (`Đọc map đã lưu`) vẽ dấu va chạm có giải thích, tô màu đường theo tốc độ và có thẻ **Phân tích lượt**. Map v1 của firmware cũ vẫn đọc được (ít dữ liệu hơn). Firmware đang dùng 97,5 % flash (61,9 / 62 KB): thêm tính năng mới phải bớt chỗ khác.
+
 ## Sa bàn web: mô phỏng, chỉnh tham số, điều khiển xe
 Mở `tools/web/sa_ban.html` bằng **Chrome hoặc Edge** (task VS Code `Web - Mo sa ban`).
 - **Mô phỏng:** chạy đúng thuật toán của firmware trong trình duyệt (`tools/web/sim.js`, cho kết quả trùng bản C++: 36 370 ms ở 400 CPS). Chỉnh 9 tham số bằng thanh trượt, chọn ô vật cản ngẫu nhiên, bấm lên sa bàn để đặt vật lạ, thử sai lệch hiệu chuẩn bánh và nhiễu cảm biến. Hiện vệt xe thật và vệt xe tự ước lượng, khe hở thân xe và va chạm.
-- **Xe thật:** nút *Kết nối* chọn cổng COM: dây USB–UART (115200) hoặc Bluetooth HC-05 đã ghép đôi (38400, cũng hiện như một cổng COM trên Windows). Xem xe chạy trực tiếp, *Đọc tham số* / *Gửi tham số* xuống xe, *START*, **DỪNG XE** (phím `Esc`), *Lưu log*.
+- **Xe thật:** nút *Kết nối* chọn cổng COM: dây USB–UART hoặc Bluetooth HC-05 đã ghép đôi (cũng hiện như một cổng COM trên Windows). Trang web chỉ còn 115200 baud, nên HC-05 phải được đặt sang 115200 (`AT+UART=115200,0,0`) và nạp env `test_static_route`; env `test_static_route_bt` (38400) chỉ dùng khi HC-05 còn ở 38400. Xem xe chạy trực tiếp, *Đọc tham số* / *Gửi tham số* xuống xe, *START*, **DỪNG XE** (phím `Esc`), *Lưu log*.
 - **Mở log:** xem lại log UART đã lưu (của xe hoặc của mô phỏng C++).
 - **Xuất cấu hình:** sinh `build_flags` cho `platformio.ini` từ các giá trị đang chỉnh.
 - Biểu đồ dùng Chart.js từ CDN; không có Internet thì chép `chart.umd.min.js` (4.4.1) vào `tools/web/vendor/`. Sa bàn và kết nối xe vẫn chạy khi offline.
 
 ### Lệnh gửi xe (UART hoặc Bluetooth, mỗi lệnh một dòng)
+Dấu `$` không bắt buộc và không phân biệt hoa thường: gõ `map`, `ping`, `range` trong Doc Serial là được.
 | Lệnh | Tác dụng |
 |---|---|
 | `$PING` | `#PONG,<trạng thái>` |
@@ -24,6 +47,21 @@ Mở `tools/web/sa_ban.html` bằng **Chrome hoặc Edge** (task VS Code `Web - 
 | `$START` / `$STOP` | như bấm SW1 để chạy / dừng (`REMOTE_STOP`) |
 | `$REBOOT` | khởi động lại (không khi đang chạy) |
 | `$CAL,START` / `$CAL,STOP` | hiệu chuẩn bằng tay khi chờ START, động cơ tắt: in `#CAL` / `#CAL_DONE,ms,xung_trái,xung_phải,góc_gyro` |
+| `$MAP` | đọc map lượt gần nhất từ flash: `#MAP_BEGIN` … `#MAP_END` (chưa có: `#MAP_EMPTY`); không khi đang chạy |
+| `$RANGE` | `#RANGE,r0,r1,r2,r3` số đọc thô 4 VL53 (mm, -1 = không có vật), để đo offset; không khi đang chạy |
+
+### Map lưu trong flash (xem lại sau khi chạy)
+Sau mỗi lượt (về đích / lỗi / STOP), khoảng 0,6 s sau khi xe dừng, firmware ghi map của lượt đó vào flash (trang 62–63, 2 KB) và in `#MAP_SAVED,<số điểm>,OK`. Map còn nguyên khi tắt nguồn và khi nạp lại code (chỉ mất khi xóa toàn bộ chip). Trong lúc ghi (~0,6 s sau khi kết thúc) xe từ chối START (`#ERR,SAVING`).
+- Nội dung: vị trí xe mỗi 200 ms (lượt dài thì giãn thành 400 ms…, tối đa 144 điểm) kèm 4 khoảng cách VL53 đã trừ offset, vật cản đã xác nhận, tham số của lượt, kết quả, và `#BEAM_FIT` (sai số từng tia so với hộp cố định).
+- Xem: cắm UART, web → *Kết nối* → *Đọc map đã lưu*. Mục *Bản đồ & hiệu chỉnh cảm biến* giữ 10 map gần nhất trong trình duyệt, *Tải file* lưu `.txt` (mở lại bằng *Mở log*).
+- Hiệu chỉnh: bảng *offset đề xuất* = offset đang dùng + sai số trung bình của từng tia (cần ≥ 10 tia trúng hộp cố định). Đo rõ nhất khi chạy với `START_FIX=0`, `RANGE_FIX=0`. *Áp dụng* gửi `$SET,RANGE_OFS_i,…` xuống xe.
+- Flash chương trình bị giới hạn 62 KB (`board_upload.maximum_size = 63488`) để không đè lên map; hiện dùng ~58 KB (đã thay `sinf`/`cosf`/`tanf` của newlib bằng bản gọn trong `test_static_route.cpp`, bớt ~5 KB), còn ~5 KB. Trang 63 cũng là EEPROM của firmware thi đấu cũ `xe_full`: nạp `xe_full` thì mất map (và ngược lại, map đè lên hiệu chuẩn đã lưu của `xe_full`).
+
+### Lọc tiếng vọng sàn (cảm biến chúc xuống)
+VL53L0X nhìn theo hình nón ~25°. Cảm biến lắp thấp hoặc chúc xuống (giá lắp lỏng, rung lên xuống) sẽ thấy **mặt sàn** ở ~150–300 mm và báo khoảng cách đó thay cho hộp phía sau. Không lọc thì sàn thành vật lạ giả, xe dừng `NO_AVOID_PATH`.
+- Lúc START, mỗi cảm biến có số đọc trung bình ≤ `FLOOR_MAX_MM` (mặc định 360) mà không khớp hộp cố định nào (lệch > 25 mm) được coi là **sàn**; in `#FLOOR,f0,f1,f2,f3` (mm, 0 = không thấy sàn).
+- Khi chạy: số đọc trong khoảng `[sàn − FLOOR_MARGIN, FLOOR_MAX_MM]` bị bỏ qua (`FLOOR_MARGIN` mặc định 40 mm); mức sàn tự bám theo khi cảm biến rung. Vật gần hơn sàn quá `FLOOR_MARGIN` vẫn là vật thật (dừng khẩn, né).
+- Giới hạn: sàn che những gì ở xa hơn nó. Cảm biến thấy sàn ở 150 mm chỉ thấy vật trong ~110 mm, nên gặp vật lạ trên đường xe sẽ **dừng an toàn** thay vì lượn né; `START_FIX`/`RANGE_FIX` cũng ít dữ liệu hơn. Cách sửa gốc là ngửa cảm biến lên ~10° để sàn ra khỏi tầm 650 mm. `$SET,FLOOR_MAX_MM,0` tắt bộ lọc.
 
 ### Hiệu chuẩn bánh xe (làm trước khi thi)
 Trên web, mục *Hiệu chuẩn bánh xe → Đo bằng tay*:
@@ -32,13 +70,24 @@ Trên web, mục *Hiệu chuẩn bánh xe → Đo bằng tay*:
 3. *Áp dụng kết quả* → chép `build_flags` (`MAP_NAM_COUNTS_PER_MM`, `MAP_NAM_TRACK_MM`) vào `platformio.ini` → nạp lại.
 Lặp lại 2–3 lần, lấy trung bình. Trên mô phỏng, chỉ lệch 2% số xung/mm là xe cách GOAL thật 21 mm dù tự báo đã về đích.
 
-Tham số chỉnh được lúc chạy (`src/static_route/tuning.h`): `CRUISE_CPS` 200–700, `APPROACH_CPS`, `AVOID_CPS`, `LAT_ACCEL`, `LATERAL_GAIN`, `HEADING_GAIN`, `FILLET_MM`, `SAFE_MARGIN`, `DETECT_MM`. Giá trị nằm trong RAM: khởi động lại là về mặc định, muốn cố định thì dán `build_flags` từ trang web. Hiệu chuẩn bánh là hằng số lúc build: `-DMAP_NAM_COUNTS_PER_MM=…f -DMAP_NAM_TRACK_MM=…f`.
+Tham số chỉnh được lúc chạy (`src/static_route/tuning.h`): `CRUISE_CPS` 200–700, `APPROACH_CPS`, `AVOID_CPS`, `LAT_ACCEL`, `LATERAL_GAIN`, `HEADING_GAIN`, `FILLET_MM`, `SAFE_MARGIN`, `DETECT_MM`, `GYRO_SCALE`, `START_FIX`, `RANGE_FIX`, `SYNC_GAIN`, `RANGE_OFS_0..3` (offset từng VL53, mm, trừ vào số đọc), `FLOOR_MAX_MM`, `FLOOR_MARGIN` (lọc tiếng vọng sàn). Giá trị nằm trong RAM: khởi động lại là về mặc định, muốn cố định thì dán `build_flags` từ trang web. Hiệu chuẩn bánh là hằng số lúc build: `-DMAP_NAM_COUNTS_PER_MM=…f -DMAP_NAM_TRACK_MM=…f`.
+
+### Menu test linh kiện qua Bluetooth
+
+Menu của `diagnostics/test_all.cpp` dùng USART1 cho cả USB–UART và HC-05. Cả `test_all` và `test_all_bt` dùng 38400 baud. HC-05 cũng cần chạy ở 38400 baud trong chế độ truyền dữ liệu. Nạp qua ST-LINK:
+
+```sh
+pio run -e test_all_bt -t upload
+pio device monitor -e test_all_bt -p COMx
+```
+
+Nối TXD của HC-05 vào PA10, RXD vào PA9 và nối chung GND. Tháo dây USB–UART khỏi PA9/PA10 khi dùng HC-05. Ghép đôi HC-05, chọn cổng COM Bluetooth đi ra và gửi `h` để hiện menu. Gửi `1`–`9` hoặc `a`–`d` để chọn từng bài, `r` để xem bảng kết quả và `x` để hủy. Dùng cửa sổ Serial Monitor để đọc kết quả từng bài test.
 
 ### Bluetooth HC-05
 HC-05 cắm vào PA9/PA10 (cùng USART1 với dây UART, chỉ dùng một trong hai). Build/nạp env `test_static_route_bt` (38400 baud; task `STM32 - Nap ban Bluetooth (HC-05 38400)`).
 
 ### Công cụ phát triển
-- `tools/run_host_tests.py`: build và chạy 58 kịch bản mô phỏng C++ (400 + 700 CPS) và đối chiếu web với C++ (task `Mo phong - Chay toan bo test`, Ctrl+Shift+P → *Run Test Task*). Cần GCC (`winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e`) và Node.js (`winget install --id OpenJS.NodeJS.LTS -e`).
+- `tools/run_host_tests.py`: build và chạy 80 kịch bản mô phỏng C++ (40 kịch bản × 400 và 700 CPS) và đối chiếu web với C++ (task `Mo phong - Chay toan bo test`, Ctrl+Shift+P → *Run Test Task*). Cần GCC (`winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e`) và Node.js (`winget install --id OpenJS.NodeJS.LTS -e`).
 - Claude Code: gõ `/kiem-tra` để build cả hai firmware, chạy toàn bộ test và nhận báo cáo tiếng Việt (`.claude/skills/kiem-tra`).
 - Extension gợi ý (`.vscode/extensions.json`): PlatformIO, Serial Monitor, Codex, Claude Code, Python.
 

@@ -19,7 +19,7 @@
 #include <VL53L0X.h>
 
 #ifndef TEST_BAUD
-#define TEST_BAUD 115200
+#define TEST_BAUD 38400
 #endif
 
 namespace {
@@ -102,8 +102,9 @@ bool initImu(uint8_t &who) {
   return false;
 }
 bool readGyroZ(float &dps) {
-  uint8_t b[2];
-  if (!readRegs(Wire, mpuAddr, 0x47, b, 2)) return false;
+  // Read one trailing byte so GYRO_ZOUT_L is not the final byte on STM32F1.
+  uint8_t b[3];
+  if (!readRegs(Wire, mpuAddr, 0x47, b, sizeof(b))) return false;
   dps = int16_t((b[0] << 8) | b[1]) / 131.0f;
   return true;
 }
@@ -281,30 +282,40 @@ void testMPU() {
   if (!imuOk) { Serial.println(F("  Khong thay 0x68/0x69 -> kiem tra SDA PB7, SCL PB6, VCC, GND")); setResult(4, FAIL); return; }
   Serial.print(F("  Dia chi 0x")); Serial.print(mpuAddr, HEX); Serial.print(F(", WHO_AM_I=0x")); Serial.println(who, HEX);
   Serial.println(F("  3 s dau de xe DUNG YEN; sau do XOAY XE bang tay: sang TRAI (nguoc kim dong ho) roi sang PHAI."));
+  motorsOff();
   int okCount = 0; bool accOk = true; float maxPos = 0, maxNeg = 0, biasSum = 0; int biasN = 0;
   for (int s = 1; s <= 10; ++s) {
     float sum = 0; int n = 0;
     const uint32_t t0 = millis();
     while (millis() - t0 < 1000) {
       float z;
-      if (readGyroZ(z)) { sum += z; ++n; }
+      if (readGyroZ(z)) {
+        sum += z;
+        ++n;
+        if (s > 3 && biasN) {
+          const float rate = z - biasSum / biasN;
+          maxPos = fmaxf(maxPos, rate);
+          maxNeg = fminf(maxNeg, rate);
+        }
+      }
       if (!waitMs(20)) return;
     }
     float g = 0;
     const bool accRead = readAcc(g);
     const float avg = n ? sum / n : 0;
     if (n > 30) ++okCount;
-    if (s <= 3) { biasSum += avg; ++biasN; }
-    else { maxPos = fmaxf(maxPos, avg); maxNeg = fminf(maxNeg, avg); }
+    if (s <= 3) { biasSum += sum; biasN += n; }
     if (!accRead || g < 0.85f || g > 1.15f) accOk = false;
     Serial.print(F("  ")); Serial.print(s); Serial.print(F("s: gyroZ=")); printSignedF(avg, 1);
     Serial.print(F(" do/s  gia toc=")); Serial.print(g, 2); Serial.print(F(" g  mau=")); Serial.println(n);
+    if (s == 3) Serial.println(F("  BAT DAU XOAY TRAI roi PHAI, moi chieu mot lan."));
   }
   Serial.print(F("  Bias khi dung yen: ")); printSignedF(biasN ? biasSum / biasN : 0, 2); Serial.println(F(" do/s"));
-  Serial.print(F("  Xoay trai lon nhat: ")); printSignedF(maxPos, 1); Serial.print(F("  xoay phai lon nhat: ")); printSignedF(maxNeg, 1); Serial.println();
-  if (maxPos > 20 && maxNeg < -20) Serial.println(F("  Thay ca 2 chieu xoay. Xoay TRAI phai ra so DUONG (+); neu nguoc -> GYRO_SIGN = -1"));
+  Serial.print(F("  Dinh gyro Z sau tru bias, max: ")); printSignedF(maxPos, 1); Serial.print(F("  min: ")); printSignedF(maxNeg, 1); Serial.println();
+  const bool rotationOk = maxPos > 20 && maxNeg < -20;
+  if (rotationOk) Serial.println(F("  Thay ca 2 chieu xoay. Xoay TRAI phai ra so DUONG (+); neu nguoc -> GYRO_SIGN = -1"));
   else Serial.println(F("  Chua thay xoay ro rang (ban co xoay xe khong?)"));
-  setResult(4, okCount >= 9 && accOk ? PASS : FAIL);
+  setResult(4, okCount >= 9 && accOk && rotationOk ? PASS : FAIL);
 }
 
 void testOneVL53(int i) {
@@ -622,6 +633,7 @@ void printMenu() {
   Serial.println(F(" d TAT CA linh kien cung luc 15 s (NANG BANH)"));
   Serial.println(F(" b Xe chay tien/lui/trai/phai (DAT XUONG SAN)"));
   Serial.println(F(" 0 Chay tat ca lan luot   r Bang ket qua   + / - PWM   x Huy   h Menu"));
+  Serial.print(F(" USART1 baud = ")); Serial.println(TEST_BAUD);
   Serial.print(F(" PWM thu hien tai = ")); Serial.println(testPwm);
 }
 
@@ -676,7 +688,7 @@ void setup() {
   pinMode(SW1_PIN, INPUT_PULLUP);
   allXshutLow();
   Serial.setRx(PA10); Serial.setTx(PA9);
-  Serial.begin(TEST_BAUD);
+  Serial.begin(TEST_BAUD, SERIAL_8N1);
   Wire.setSDA(PB7); Wire.setSCL(PB6); Wire.begin(); Wire.setClock(100000);
   bus2.begin(); bus2.setClock(100000);
   delay(300);

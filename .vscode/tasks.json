@@ -5,12 +5,15 @@
     {
       "label": "STM32 - Nap code / Serial",
       "type": "process",
-      "command": "${env:USERPROFILE}/.platformio/penv/Scripts/python.exe",
+      "command": "${env:HOME}/.platformio/penv/bin/python",
       "args": [
         "${workspaceFolder}/NhungProject_clean/tools/stm32.py",
         "${input:stm32Action}",
         "${file}"
       ],
+      "windows": {
+        "command": "${env:USERPROFILE}/.platformio/penv/Scripts/python.exe"
+      },
       "options": {
         "cwd": "${workspaceFolder}/NhungProject_clean"
       },

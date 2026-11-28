@@ -26,6 +26,11 @@ constexpr float HoldBeforeMm = BoxHalf + BodyHalfLength - 15.0f, HoldAfterMm = H
 constexpr float RampMm = 300.0f, MinRampMm = 100.0f, MaxOffsetMm = 260.0f;
 constexpr float RampCurv = 0.01f;            // peak curvature of a ramp (radius >= 100 mm)
 constexpr float PlanCurvMax = 0.75f/60.0f;   // detour curvature limit: 75% of the controller's 1/60
+// Late swerve: the VL53s also see the floor at ~15 cm, so a box shows up only ~20 cm ahead of the
+// car centre, too late for the smooth detour above. Without stopping, try a sharper one: full offset
+// already HoldLateMm before the box centre, ramps up to RampCurvLate, path curvature up to
+// PlanCurvLate (radius 50 mm = the controller's MaxCurv). The footprint check keeps FootMarginMm.
+constexpr float HoldLateMm = 40.0f, RampCurvLate = 0.018f, PlanCurvLate = 0.02f;
 constexpr float PlanStepMm = 25.0f;          // footprint check spacing along a detour
 // Snap a hit to a MAP box within 45 mm: covers odometry drift (~1.5% over 3 m) so the
 // fixed boxes are never mistaken for new ones. Trade-off: an unknown box standing
@@ -35,7 +40,7 @@ constexpr float MergeMm = 90.0f, HitMergeMm = 30.0f;  // boxes never overlap: ce
 // Last gap (station) to commit: shortest ramp + hold must still fit, plus braking margin.
 constexpr float DecideMm = HoldBeforeMm + MinRampMm + 120.0f;
 // Shortest raised-cosine ramp for an offset d: peak curvature d*pi^2/(2L^2) <= RampCurv.
-float rampFor(float d) { return bound(sqrtf(fabsf(d)*Pi*Pi/(2*RampCurv)), MinRampMm, RampMm); }
+float rampFor(float d, float curv = RampCurv) { return bound(sqrtf(fabsf(d)*Pi*Pi/(2*curv)), MinRampMm, RampMm); }
 constexpr uint8_t ConfirmHits = 3;
 constexpr uint32_t ForgetMs = 2000;  // a confirmed box unseen this long (and unplanned) may be recycled
 
@@ -195,21 +200,22 @@ struct ObstacleMap {
     }
     // Footprint gap of the car at (x,y,heading) to fixed boxes, confirmed boxes, the
     // forbidden zone and the map sides (the bottom edge is open: START/GOAL lie below it).
-    // Exactly one of the 4 random candidates appears: until one is confirmed, a detour
-    // must not cut through any candidate spot.
+    // The course holds ONE random object, at a candidate spot or anywhere else: until it is
+    // confirmed, a detour must not cut through any candidate spot; once it is (an 'R' at a
+    // spot or a 'U' elsewhere), the other spots are known to be empty and free to drive.
     float clearance(float x, float y, float h) const {
         const float c = cosf(h), s = sinf(h);
         float gap = 1.0e9f;
-        bool randomFound = false;
+        bool objectFound = false;
         for (const auto &o : StaticMap::FIXED_OBSTACLES)
             gap = fminf(gap, footprintGap(x, y, c, s, o.x, o.y, BoxHalf, BoxHalf));
         for (unsigned i = 0; i < count; ++i) {
             const Obstacle &o = items[i];
             if (!o.confirmed) continue;
-            randomFound |= o.kind == 'R';
+            objectFound |= o.kind == 'R' || o.kind == 'U';
             gap = fminf(gap, footprintGap(x, y, c, s, o.x, o.y, BoxHalf, BoxHalf));
         }
-        if (!randomFound)
+        if (!objectFound)
             for (const auto &o : StaticMap::POSSIBLE_OBSTACLES)
                 gap = fminf(gap, footprintGap(x, y, c, s, o.x, o.y, BoxHalf, BoxHalf));
         const auto &f = StaticMap::FORBIDDEN;
@@ -224,12 +230,13 @@ struct ObstacleMap {
 
 // Footprint check of a detour on [from, to]: true when its shape is trackable (no offset
 // deep toward an arc centre, curvature within PlanCurvMax) and the body keeps FootMarginMm.
-bool checkDetour(const Path &path, const ObstacleMap &map, const Avoidance &a, float from, float to, float &worst) {
+bool checkDetour(const Path &path, const ObstacleMap &map, const Avoidance &a, float from, float to, float &worst,
+                 float curvMax = PlanCurvMax) {
     worst = 1.0e9f;
     for (float s = from; s <= to; s += PlanStepMm) {
         const PathPoint p = path.at(s);
         const Shift sh = a.at(s);
-        if (1 - p.k*sh.d < 0.5f || fabsf(shiftedCurv(p.k, sh)) > PlanCurvMax) return false;
+        if (1 - p.k*sh.d < 0.5f || fabsf(shiftedCurv(p.k, sh)) > curvMax) return false;
         const float h = shiftedHeading(p.h, p.k, sh);
         worst = fminf(worst, map.clearance(p.x - sinf(p.h)*sh.d, p.y + cosf(p.h)*sh.d, h));
         if (worst < FootMarginMm) return false;
@@ -246,9 +253,12 @@ PlanResult planAvoid(const Path &path, const ObstacleMap &map, uint8_t id, float
     const float room = s1 - from, roomAfter = path.length - 40.0f - s2;
     float best = 1.0e9f;
     bool found = false, tooClose = false;
-    for (int side = 0; side < 2; ++side) {
+    // A square box on a diagonal leg sticks out up to 1.41x its half size across the path, so
+    // PassMm alone left ~11 mm (< FootMarginMm) on most of this course: also try 15 / 30 mm wider.
+    for (int side = 0; side < 2; ++side)
+    for (float extra = 0; extra <= 30.0f; extra += 15.0f) {
         Avoidance a;
-        a.offset = side ? latObs - PassMm : latObs + PassMm;
+        a.offset = side ? latObs - PassMm - extra : latObs + PassMm + extra;
         if (fabsf(a.offset) > MaxOffsetMm) continue;
         const float ramp = rampFor(a.offset);
         if (roomAfter < ramp) continue;
@@ -258,9 +268,15 @@ PlanResult planAvoid(const Path &path, const ObstacleMap &map, uint8_t id, float
         a.s0 = s1 - fmaxf(ramp, fminf(RampMm, room)); a.s1 = s1; a.s2 = s2; a.s3 = s2 + fminf(RampMm, roomAfter);
         float worst = 0;
         if (!checkDetour(path, map, a, a.s0, a.s3, worst)) continue;
-        if (room < ramp) { tooClose = true; continue; }
+        if (room < ramp) {  // seen late: the sharper swerve, still without stopping
+            const float s1L = sObs - HoldLateMm, rampL = rampFor(a.offset, RampCurvLate);
+            if (s1L - from < rampL) { tooClose = true; continue; }
+            a.s1 = s1L; a.s0 = s1L - rampL;
+            if (!checkDetour(path, map, a, a.s0, a.s3, worst, PlanCurvLate)) { tooClose = true; continue; }
+        }
         const float score = fabsf(a.offset) - 0.2f*worst;
         if (score < best) { best = score; out = a; found = true; }
+        break;  // the smallest offset that works on this side
     }
     return found ? PlanResult::Ok : tooClose ? PlanResult::TooClose : PlanResult::NoRoom;
 }

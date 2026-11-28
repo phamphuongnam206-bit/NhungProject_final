@@ -58,8 +58,17 @@ struct Rig {
     bool separateTruth = false;
     Pose truth = StartPose;
     float trueScale[2] = {1, 1}, trueGyro = 1;
+    float rangeBias[4]{};            // true VL53 offset: the sensor reads this much long (mm)
+    int kickTicks = 0;               // > 0: the car is jolted (gyro 8 deg/s, 1 count) for that many ticks
+    float floorAt[4]{};
+    int stuckMm[4]{};                // > 0: after the START this sensor reports exactly this (log 28/11: 257)
+    bool stuckOn = false;              // sensor tilted down: sees the floor this far (0 = never), +-8 mm wobble
+    bool jolt = false;               // press() bumps the car like a real hand on SW1
     bool motorModel = false;         // wheels follow the PWM through cpsFromPwm, not the request
     float motorGain[2] = {1, 1};
+    int stiction[2] = {0, 0};        // a standing wheel needs at least this |PWM| to start
+    int loadPwm[2] = {0, 0};         // floor load: this much PWM only overcomes friction (bench table is unloaded)
+    float peakCps[2] = {0, 0};       // fastest measured wheel speed of the run (wheels[i].cps)
     Rig() {
         for (const auto &o : StaticMap::FIXED_OBSTACLES) world.push_back({float(o.x), float(o.y)});
         RangeSensors::begin();
@@ -80,6 +89,10 @@ struct Rig {
                 const float t = rayBox(ox, oy, dx, dy, b);
                 if (t >= 0) best = fminf(best, t);
             }
+            if (floorAt[i] > 0)  // the cone reaches the floor: the nearer of floor and box
+                best = fminf(best, floorAt[i] + 8.0f*::sinf(0.0013f*float(now) + 1.7f*float(i)));
+            if (best < 1.0e9f) best += rangeBias[i];
+            if (stuckOn && stuckMm[i] && best > stuckMm[i]) best = float(stuckMm[i]);
             const uint16_t mm = best <= RangeSensors::MaxUsefulMm ? uint16_t(lroundf(fmaxf(best, 1)))
                                                                    : RangeSensors::NoTarget;
             RangeSensors::inject(i, mm, now);
@@ -90,28 +103,33 @@ struct Rig {
         now += 10;
         for (int i=0; i<2; ++i) {
             float demand = request.v+(i ? 0.5f : -0.5f)*Track*request.w;
-            if (motorModel) demand = motorGain[i]*cpsFromPwm(i, driven[i])/CountsPerMm[i];
+            const int loaded = driven[i] > 0 ? std::max(0, driven[i]-loadPwm[i]) : std::min(0, driven[i]+loadPwm[i]);
+            if (motorModel) demand = motorGain[i]*cpsFromPwm(i, loaded)/CountsPerMm[i];
+            if (motorModel && fabsf(actual[i]) < 5 && abs(driven[i]) < stiction[i]) demand = 0;  // stuck
             if (!driven[i] || lockedWheel==i) demand = 0;
             actual[i] += (demand-actual[i])*0.25f;
             residual[i] += actual[i]*dt*CountsPerMm[i];
             const int ticks = lroundf(residual[i]); residual[i] -= ticks;
             count[i] += (reversed && i==0 ? -1 : 1)*EncoderSign[i]*ticks;
+            peakCps[i] = fmaxf(peakCps[i], fabsf(wheels[i].cps));
         }
         const float vl = actual[0]/trueScale[0], vr = actual[1]/trueScale[1];
         const float tw = (vr-vl)/Track, tv = 0.5f*(vl+vr);
-        truth.x += tv*dt*cosf(truth.h+tw*dt*0.5f); truth.y += tv*dt*sinf(truth.h+tw*dt*0.5f);
+        truth.x += tv*dt*::cosf(truth.h+tw*dt*0.5f); truth.y += tv*dt*::sinf(truth.h+tw*dt*0.5f);
         truth.h = wrap(truth.h+tw*dt);
-        const float raw = 0.65f + (freezeYaw ? 0 : trueGyro*tw/Rad);
+        const float raw = 0.65f + (freezeYaw ? 0 : trueGyro*tw/Rad) + (kickTicks ? 8.0f : 0.0f);
+        if (kickTicks) { --kickTicks; count[0] += EncoderSign[0]; }  // hand bump: SW1 press
         if (rangesOn) injectRanges();
         serviceUi(down, now, count[0], count[1]);
         control(now, count[0], count[1], ImuRead::NewSample, raw, true);
+        serviceStore(now);
         if (!separateTruth) truth = pose;  // ideal rig: the estimate IS the truth
         assert(abs(driven[0]) <= RoutePwmMax && abs(driven[1]) <= RoutePwmMax);
         if (state != RobotState::RUN_ROUTE) assert(!driven[0] && !driven[1]);
         if (state == RobotState::RUN_ROUTE)
             for (size_t i = 0; i < world.size(); ++i) {
                 const float c = boxDistance(truth.x, truth.y, world[i].x, world[i].y, BoxHalf);
-                const float f = footprintGap(truth.x, truth.y, cosf(truth.h), sinf(truth.h),
+                const float f = footprintGap(truth.x, truth.y, ::cosf(truth.h), ::sinf(truth.h),
                                              world[i].x, world[i].y, BoxHalf, BoxHalf);
                 minClear = fminf(minClear, c); minFoot = fminf(minFoot, f);
                 if (i >= size_t(StaticMap::FIXED_COUNT)) { minExtra = fminf(minExtra, c); minFootExtra = fminf(minFootExtra, f); }
@@ -124,6 +142,7 @@ struct Rig {
         assert(state==RobotState::WAIT_START && runNumber==0 && fabsf(gyroBias-0.65f)<0.001f);
     }
     void press() {
+        if (jolt) kickTicks = 5;     // pressing SW1 by hand bumps the car (~0.4 deg, 5 counts)
         for (int i=0; i<6; ++i) tick(false);
         tick(true); tick(false); tick(true);    // contact bounce
         for (int i=0; i<4; ++i) tick(true);
@@ -170,6 +189,8 @@ struct Rig {
         if (travelled<minTravel || travelled>maxTravel) std::cerr << "travelled " << travelled << '\n';
         assert(travelled>minTravel && travelled<maxTravel && target==4);
         assert(!driven[0] && !driven[1] && std::string(stopReason)=="GOAL_REACHED");
+        if (has("#HIT,")) std::cerr << log.substr(log.find("#HIT,"), 120) << '\n';
+        assert(!has("#HIT,") && mapRec.hitCount==0);  // a clean run reports no collision
         // LED stays solid for FinishHoldMs after the goal, then WAIT_START blinks again.
         for (unsigned t=0; t<FinishHoldMs; t+=10) assert(ledOn(now+t));
     }
@@ -182,6 +203,13 @@ struct Rig {
         assert(log.find(std::string("#STOP_REASON,")+reason)!=std::string::npos);
     }
     bool has(const std::string &text) const { return log.find(text)!=std::string::npos; }
+    // Last "#BEAM_FIT,i,n,mean,rms" in the log: n and mean.
+    bool beamFit(unsigned i, unsigned &n, float &mean) const {
+        const size_t p = log.rfind("#BEAM_FIT," + std::to_string(i) + ",");
+        if (p == std::string::npos) return false;
+        unsigned idx = 0; float rms = 0;
+        return sscanf(log.c_str()+p, "#BEAM_FIT,%u,%u,%f,%f", &idx, &n, &mean, &rms) == 4;
+    }
 };
 
 // The filleted reference itself must clear every fixed box, the forbidden zone and the
@@ -248,7 +276,47 @@ int main(int argc, char **argv) {
         cmd("$SET,SAFE_MARGIN,30"); assert(ClearMm==80 && PassMm==140);
         cmd("$DEFAULTS"); assert(ClearMm==BodyHalfWidth+StaticMap::SAFE_MARGIN && CruiseCps==DefaultTuning.cruiseCps);
         cmd("$STOP"); assert(rig.has("#ERR,STATE"));
-        cmd("FOO"); assert(rig.has("#ERR,FORMAT"));
+        cmd("$MAP"); assert(rig.has("#MAP_EMPTY"));   // nothing stored yet
+        cmd("$RANGE"); assert(rig.has("#RANGE,"));
+        cmd("$SET,RANGE_OFS_2,23"); assert(tune.rangeOfs2==23 && rig.has("#PARAM,RANGE_OFS_2,23,-60,60"));
+        cmd("$SET,RANGE_OFS_2,61"); assert(tune.rangeOfs2==23 && fabsf(rangeMm(2, 100)-77)<1e-4f);
+        cmd("$DEFAULTS"); assert(tune.rangeOfs2==0);
+        cmd("FOO"); assert(rig.has("#ERR,UNKNOWN_COMMAND"));
+        { const size_t at = rig.log.size(); cmd("map"); assert(rig.log.find("#MAP_EMPTY", at)!=std::string::npos); }
+        { const size_t at = rig.log.size(); cmd(" ping"); assert(rig.log.find("#PONG,", at)!=std::string::npos); }
+        { const size_t at = rig.log.size(); cmd("set,cruise_cps,450"); assert(CruiseCps==450 && rig.log.find("#PARAM,CRUISE_CPS,450", at)!=std::string::npos); }
+        { cmd("cal,start"); assert(cal.active); cmd("cal,stop"); assert(!cal.active && rig.has("#CAL_DONE,")); cmd("$DEFAULTS"); }
+        {   // typed in a terminal with corrections: "cal,st\" <BS> "art", "ca"<DEL>"al,stop"
+            const char *typed = "cal,stx\b" "art\r";  // -> "cal,start"
+            for (const char *p = typed; *p; ++p) rxByte(*p, rig.now);
+            rig.flush(); assert(cal.active);
+            for (const char *p = "cax\x7fl,s\x01top\n"; *p; ++p) rxByte(*p, rig.now);
+            rig.flush(); assert(!cal.active);
+        }
+        {   // BLE pacing: slower run log and a byte budget, back to UART pace on request
+            cmd("link,ble"); assert(logMs == BleLogMs && txRate == BleBytesPerSec && rig.has("#ACK,LINK_BLE"));
+            cmd("$LINK,UART"); assert(logMs == LOG_MS && txRate == 0 && rig.has("#ACK,LINK_UART"));
+            const size_t at = rig.log.size(); cmd("$LINK,X"); assert(rig.log.find("#ERR,FORMAT", at) != std::string::npos);
+        }
+        {   // auto-baud bookkeeping: a mistyped command is not junk, wrong-baud bytes are,
+            // an understood command clears them and locks the rate
+            rxJunk = 0; rxUnderstood = false;
+            for (const char *p = "pign\n"; *p; ++p) rxByte(*p, rig.now);
+            rig.flush(); assert(rxJunk == 0 && !rxUnderstood && rig.has("#ERR,UNKNOWN_COMMAND"));
+            const int junk[] = {0x00, 0xf8, 0x80, 0xe0};
+            for (int c : junk) rxByte(c, rig.now + 5);
+            assert(rxJunk == 4 && rxJunkAt == rig.now + 5);
+            rxByte('\n', rig.now);  // junk line cleared from the buffer, nothing understood
+            for (const char *p = "$PING\n"; *p; ++p) rxByte(*p, rig.now);
+            rig.flush(); assert(rxJunk == 0 && rxUnderstood);
+        }
+        {   // hand turn too fast while waiting: warning, no fault
+            cmd("cal,start");
+            for (int i=0; i<3; ++i) { rig.now += 10; control(rig.now, rig.count[0], rig.count[1], ImuRead::NewSample, 300, true); rig.flush(); }
+            assert(state==RobotState::WAIT_START && rig.has("#ERR,GYRO_TOO_FAST"));
+            cmd("cal,stop"); rig.tick(false); assert(state==RobotState::WAIT_START);
+        }
+        { const size_t at = rig.log.size(); cmd("#"); assert(rig.log.find("#ERR,FORMAT", at)!=std::string::npos); }
         cmd("$XYZ"); assert(rig.has("#ERR,UNKNOWN_COMMAND"));
         cmd("$START"); assert(rig.has("#ACK,START"));
         rig.tick(false); assert(state==RobotState::RUN_ROUTE);
@@ -256,10 +324,15 @@ int main(int argc, char **argv) {
         cmd("$SET,CRUISE_CPS,300"); assert(rig.has("#ERR,BUSY") && CruiseCps==DefaultTuning.cruiseCps);
         cmd("$CAL,START"); assert(!cal.active);  // refused while the route runs
         cmd("$REBOOT"); assert(!rebootRequested);
+        { const size_t before = rig.log.size(); cmd("$RANGE"); cmd("$MAP");
+          assert(rig.log.find("#ERR,BUSY", before)!=std::string::npos && rig.log.find("#RANGE,", before)==std::string::npos); }
         for (int i=0; i<30; ++i) rig.tick(false);
         cmd("$STOP"); assert(rig.has("#ACK,STOP"));
         rig.tick(false);
         assert(state==RobotState::WAIT_START && rig.has("#STOP_REASON,REMOTE_STOP") && !driven[0] && !driven[1]);
+        cmd("$START"); assert(rig.has("#ERR,SAVING"));  // the stopped run is written to flash first
+        for (int i=0; i<70; ++i) rig.tick(false);
+        assert(rig.has("#MAP_SAVED,") && !mapSavePending && storedMapValid() && state==RobotState::WAIT_START);
         cmd("$PING"); assert(rig.has("#PONG,WAIT_START"));
         // Hand calibration: push 1000 mm, the encoders count, motors stay off.
         cmd("$CAL,STOP"); assert(rig.has("#ERR,STATE"));
@@ -291,6 +364,148 @@ int main(int argc, char **argv) {
         m.overflow = false;
         assert(box(5000, 5000, 1000+ForgetMs+1) && !m.overflow);  // stale entries are recycled
         assert(m.classify(50, 150-BoxHalf, 0, 1, 0).kind=='F' && !m.note(m.classify(50, 100, 0, 1, 0), 50, 100, 0));
+    } else if (scenario=="map") {
+        // Full run -> record saved to (emulated) flash after the stop -> "$MAP" dump.
+        rig.ready(); rig.start(); rig.finish();
+        assert(mapSavePending && !rig.has("#MAP_SAVED"));
+        for (int i=0; i<70; ++i) rig.tick(true);
+        assert(rig.has("#MAP_SAVED,") && rig.has(",OK") && storedMapValid());
+        const MapRecord &m = *storedMap();
+        assert(m.runNumber==1 && m.points>=40 && m.points<=MaxMapPoints && std::string(m.reason)=="GOAL_REACHED");
+        assert(m.paramCount==TuneCount && fabsf(m.goalError-goalError())<0.01f && m.beams[1].n>=10);
+        assert(m.hitCount==0 && m.warned==0 && m.interval*(m.points-1) <= m.totalMs && m.totalMs < m.interval*(m.points+1));
+        const MapPoint &last = m.pts[m.points-1];
+        assert(abs(last.x-int(GOAL_X))<30 && abs(last.y-int(GOAL_Y))<40);
+        // Wheel data per point: mid-run both wheels driven forward near their targets, on a leg.
+        const MapPoint &mid = m.pts[m.points/2];
+        assert(mid.pwm[0]>0 && mid.pwm[1]>0 && mid.tgt[0]>0 && mid.tgt[1]>0 && (mid.where>>4)>=1 && (mid.where>>4)<=4);
+        assert(fabsf(float(mid.cps[0]-mid.tgt[0]))<0.25f*float(mid.tgt[0]) && abs(int(mid.cross))<20);
+        const size_t from = rig.log.size();
+        char b[16]; snprintf(b, sizeof(b), "$MAP"); handleCommand(b);
+        for (int i=0; i<400 && mapDump.active; ++i) rig.tick(false);
+        const std::string dump = rig.log.substr(from);
+        size_t pts = 0;
+        for (size_t p = 0; (p = dump.find("#MAP_PT,", p)) != std::string::npos; ++p) ++pts;
+        assert(!mapDump.active && dump.find("#MAP_BEGIN,1,")!=std::string::npos && pts==m.points);
+        assert(dump.find("#MAP_PARAM,RANGE_OFS_3,0")!=std::string::npos && dump.find("#MAP_RESULT,GOAL_REACHED,")!=std::string::npos);
+        assert(dump.find("#BEAM_FIT,3,")!=std::string::npos && dump.find("#MAP_END,1")!=std::string::npos && !tx.droppedEvents);
+        assert(dump.find("#MAP_ACCEL,0")!=std::string::npos && dump.find("#MAP_HIT")==std::string::npos && dump.find("#MAP_WARN")==std::string::npos);
+        {   // v2 point line: 17 fields after the tag (t,x,y,yaw,4 ranges,6 wheel values,cross,phase,node)
+            const size_t a = dump.find("#MAP_PT,"), e = dump.find('\n', a);
+            const std::string ptLine = dump.substr(a, e-a);
+            assert(std::count(ptLine.begin(), ptLine.end(), ',')==17);
+        }
+        std::cout << m.points << " points every " << m.interval << " ms, " << sizeof(MapRecord) << " B record, "
+                  << dump.size() << " B dump\n";
+        if (argc>2) { std::ofstream out(argv[2], std::ios::binary); out << dump; assert(out.good()); }
+        if (argc>3) {  // raw flash image: checks tools/read_map_stlink.py against this dump
+            std::ofstream out(argv[3], std::ios::binary);
+            out.write(reinterpret_cast<const char*>(hostFlash), sizeof(hostFlash)); assert(out.good());
+        }
+        // Corrupt one byte: the check value rejects it.
+        hostFlash[100] ^= 1; assert(!storedMapValid()); hostFlash[100] ^= 1; assert(storedMapValid());
+    } else if (scenario=="range-ofs" || scenario=="range-ofs-raw") {
+        // Sensor 2 (J10) reads 23 mm long. Uncompensated (position fixes off so they cannot hide
+        // it) #BEAM_FIT shows ~23 mm on that sensor only; with RANGE_OFS_2 = 23 it is ~0.
+        rig.rangeBias[2] = 23;
+        if (scenario=="range-ofs") tune.rangeOfs2 = 23;
+        else { tune.rangeFix = 0; tune.startFix = 0; }
+        rig.ready(); rig.start(); rig.finish();
+        for (unsigned i = 0; i < 4; ++i) {
+            unsigned n = 0; float mean = 0;
+            assert(rig.beamFit(i, n, mean));
+            std::cout << "sensor " << i << ": " << n << " beams, mean " << mean << " mm\n";
+            if (n < 10) continue;
+            if (i==2 && scenario=="range-ofs-raw") assert(mean>18 && mean<28);
+            else assert(fabsf(mean)<3);
+        }
+        unsigned n2 = 0; float m2 = 0; assert(rig.beamFit(2, n2, m2) && n2>=10);
+    } else if (scenario=="stuck-257") {
+        // Map 28/11: J10 gave -1 at START (no floor learned), then exactly 257 mm on the move ->
+        // a phantom box, NO_AVOID_PATH on leg N2->N3. Identical repeats must be dropped.
+        rig.stuckMm[2] = 257;
+        rig.ready(); rig.start(); rig.stuckOn = true;
+        rig.finish(2800, 3020);
+        assert(!rig.has("#OBSTACLE,0,UNKNOWN") && !rig.has("#AVOID"));
+        std::cout << "stuck 257 mm on J10 ignored, goal " << goalError() << " mm\n";
+    } else if (scenario=="floor-off") {
+        // Same floor, filter off (FLOOR_MAX_MM = 0): the floor turns into phantom obstacles.
+        const float f[4] = {150, 152, 195, 268};
+        for (int i = 0; i < 4; ++i) rig.floorAt[i] = f[i];
+        tune.floorMaxMm = 0;
+        rig.ready(); rig.start();
+        for (int i=0; i<9000 && state==RobotState::RUN_ROUTE; ++i) rig.tick(true);
+        std::cout << "filter off: " << stopReason << (rig.has("#OBSTACLE,0,UNKNOWN") ? ", phantom obstacles" : "") << '\n';
+        assert(rig.has("#OBSTACLE,0,UNKNOWN") && std::string(stopReason)!="GOAL_REACHED");
+    } else if (scenario=="floor" || scenario=="floor-late") {
+        // The real car (2026-11-28): all four VL53 see the floor at ~150/150/190/270 mm.
+        // Floor echoes must not become obstacles; a real box nearer than the floor still stops it.
+        const float f[4] = {150, 152, 195, 268};
+        for (int i = 0; i < 4; ++i) rig.floorAt[i] = f[i];
+        rig.jolt = true;  // real log 28/11: the SW1 bump used to wipe the START averages (#FLOOR,0,0,0,0)
+        rig.ready(); rig.start();
+        for (int i = 0; i < 4; ++i)
+            if (fabsf(floorMm[i]-f[i])>12) { std::cerr << "floor " << i << " learned " << floorMm[i] << '\n'; assert(false); }
+        assert(rig.has("#FLOOR,"));
+        if (scenario=="floor") {
+            rig.finish(2800, 3020);
+            assert(!rig.has("#OBSTACLE,0,UNKNOWN") && !rig.has("#AVOID"));
+            std::cout << "floor echoes ignored, goal error " << goalError() << " mm, body gap " << rig.minFoot << " mm\n";
+        } else {
+            for (int i=0; i<9000 && station<1500; ++i) rig.tick(false);
+            assert(state==RobotState::RUN_ROUTE);
+            rig.world.push_back({pose.x+230*::cosf(pose.h), pose.y+230*::sinf(pose.h)});
+            for (int i=0; i<300 && state==RobotState::RUN_ROUTE; ++i) rig.tick(false);
+            for (int i=0; i<60; ++i) rig.tick(false);
+            std::cout << "stop " << stopReason << ", clearance to box " << rig.minExtra << " mm\n";
+            const std::string why = stopReason;
+            assert(why=="OBSTACLE_TOO_CLOSE" || why=="OBSTACLE_STOP" || why=="NO_AVOID_PATH");
+            assert(rig.minExtra>BodyHalfLength);
+            rig.checkFault(stopReason);
+        }
+    } else if (scenario=="stall-ignored") {
+        // STALL_STOP = 0: a locked left wheel no longer stops the car with WHEEL_L_STALL_DIR.
+        tune.stallStop = 0;
+        rig.ready(); rig.start();
+        for (int i=0; i<140 && state==RobotState::RUN_ROUTE; ++i) rig.tick(false,false,0);
+        assert(std::string(stopReason).find("STALL")==std::string::npos);
+        std::cout << "locked left wheel, 1.4 s: " << stopReason << '\n';
+    } else if (scenario=="early-press") {
+        // SW1 pressed (and released) while the gyro still calibrates: the run starts the moment
+        // calibration ends, no second press.
+        previousCount[0]=rig.count[0]; previousCount[1]=rig.count[1];
+        for (int i=0; i<20; ++i) rig.tick(false);
+        assert(state==RobotState::INITIALIZATION);
+        for (int i=0; i<5; ++i) rig.tick(true);
+        for (int i=0; i<5; ++i) rig.tick(false);
+        assert(state==RobotState::INITIALIZATION && startQueued);
+        for (int i=0; i<400 && state!=RobotState::RUN_ROUTE; ++i) rig.tick(false);
+        assert(state==RobotState::RUN_ROUTE && runNumber==1 && !startQueued && rig.has("#WAIT_START"));
+        for (int i=0; i<9000 && state==RobotState::RUN_ROUTE; ++i) rig.tick(false);
+        assert(state==RobotState::FINISH_BLINK && std::string(stopReason)=="GOAL_REACHED");
+        for (int i=0; i<500; ++i) rig.tick(false);
+        assert(state==RobotState::WAIT_START && runNumber==1);  // no extra run without a new press
+        // Stop the 2nd run with SW1, press again at once: it waits for the map save, then runs.
+        rig.press(); for (int i=0; i<5; ++i) rig.tick(false);
+        assert(state==RobotState::RUN_ROUTE && runNumber==2);
+        for (int i=0; i<80; ++i) rig.tick(false);
+        rig.press(); for (int i=0; i<3; ++i) rig.tick(false);
+        assert(state==RobotState::WAIT_START && mapSavePending && rig.has("#STOP_REASON,MANUAL_SW1"));
+        rig.press(); for (int i=0; i<3; ++i) rig.tick(false);
+        assert(state==RobotState::WAIT_START && startQueued);   // not lost, not overwriting the save
+        for (int i=0; i<80 && state!=RobotState::RUN_ROUTE; ++i) rig.tick(false);
+        assert(state==RobotState::RUN_ROUTE && runNumber==3 && storedMap()->runNumber==2);
+    } else if (scenario=="auto-start") {
+        // Power on, no SW1: the first run starts by itself autoStartMs after WAIT_START, once.
+        autoStartMs = 1500;
+        rig.ready();
+        const uint32_t waitAt = stateAt;
+        for (int i=0; i<200 && state==RobotState::WAIT_START; ++i) rig.tick(false);
+        assert(state==RobotState::RUN_ROUTE && runNumber==1 && rig.now-waitAt>=1500 && rig.now-waitAt<1600);
+        for (int i=0; i<9000 && state==RobotState::RUN_ROUTE; ++i) rig.tick(false);  // nobody touches SW1
+        assert(state==RobotState::FINISH_BLINK && std::string(stopReason)=="GOAL_REACHED" && goalError()<=POSITION_TOL_MM);
+        for (int i=0; i<500; ++i) rig.tick(false);  // FINISH hold, back to WAIT_START: no second run
+        assert(state==RobotState::WAIT_START && runNumber==1);
     } else if (scenario=="uart") {
         const std::string line(100,'s');
         for (int i=0; i<30; ++i) tx.push(line.c_str(),true);
@@ -310,6 +525,12 @@ int main(int argc, char **argv) {
         const bool place = scenario=="place", drift = scenario.rfind("drift",0)==0;
         const bool motor = scenario.rfind("motor",0)==0;
         if (motor) { rig.motorModel = true; rig.motorGain[1] = 0.85f; }
+        const bool stuck = scenario.rfind("stiction",0)==0;
+        if (stuck) { rig.motorModel = true; rig.stiction[0] = 24; }  // left wheel: PWM 18 still stood (log 28/11)
+        // Real floor (log 28/11 13:44): right wheel at PWM 58 still only ~8 CPS of 415 asked.
+        // Load eats 30 / 45 PWM, right motor also 15 % weaker: the old caps (PWM 85, I 30) crawl.
+        const bool load = scenario=="floor-load";
+        if (load) { rig.motorModel = true; rig.loadPwm[0] = 30; rig.loadPwm[1] = 45; rig.motorGain[1] = 0.85f; }
         if (scenario=="motor-nosync") tune.syncGain = 0;
         if (place || drift) rig.separateTruth = true;
         if (place) rig.truth = {StartPose.x+20, StartPose.y-15, StartPose.h+4*Rad};
@@ -318,7 +539,8 @@ int main(int argc, char **argv) {
         // Unknown boxes: one partly intruding on the last leg (room to sidestep), one
         // dead centre in the N1->N2 corridor (no 100 mm gap either side: must stop safely).
         if (scenario=="block") rig.world.push_back({1510, 307});
-        if (scenario=="block-center") rig.world.push_back({362, 652});
+        if (scenario=="block-center" || scenario=="goal-first-phantom") rig.world.push_back({362, 652});
+        if (scenario.rfind("goal-first",0)==0) goalFirst = true;
         rig.ready();
         assert(ledOn(stateAt) && !ledOn(stateAt+250) && ledOn(stateAt+500));
         rig.start();
@@ -360,6 +582,19 @@ int main(int argc, char **argv) {
                 assert(fabsf(goalError()-error1)<POSITION_TOL_MM && fabsf(travelled-dist1)<POSITION_TOL_MM);
                 std::cout << "simulation " << time1 << " ms, " << dist1 << " mm, goal error " << error1 << " mm, max cross " << maxCross << " mm\n";
             }
+        } else if (stuck) {
+            // Left wheel needs 24 PWM to start: the kick must not upset tracking or the sync.
+            rig.finish(2700, 3150);
+            std::cout << "left wheel stiction 24 PWM, kick " << tune.kickPwmL << ": goal " << goalError()
+                      << " mm, max cross " << maxCross << " mm, max sync " << sync.maxMm << " mm\n";
+            assert(sync.maxMm < 8);
+        } else if (load) {
+            const uint32_t t0 = rig.now;
+            rig.finish(2650, 3150);
+            std::cout << "floor load 30/45 PWM: " << (rig.now-t0)/1000.0f << " s, peak wheel CPS "
+                      << rig.peakCps[0] << "/" << rig.peakCps[1] << " of " << CruiseCps << ", goal " << goalError()
+                      << " mm, max cross " << maxCross << " mm, max sync " << sync.maxMm << " mm\n";
+            assert(rig.peakCps[0] > 0.85f*CruiseCps && rig.peakCps[1] > 0.85f*CruiseCps);
         } else if (motor) {
             float worstHead = 0;
             rig.finish(2700, 3150);
@@ -398,11 +633,77 @@ int main(int argc, char **argv) {
             assert(rig.has("#AVOID_FAIL,0,NO_ROOM"));
             assert(rig.minExtra>150);  // decided well before the box
             rig.checkFault("NO_AVOID_PATH");
+        } else if (scenario.rfind("goal-first",0)==0) {
+          // Drive on without touching SW1 (finish() holds it: a new press after release = stop).
+          auto toGoal = [&]() {
+              for (int i=0; i<9000 && state==RobotState::RUN_ROUTE; ++i) rig.tick(false);
+              std::cout << "stop " << stopReason << ", goal " << goalError() << " mm, travelled " << travelled << " mm\n";
+              assert(state==RobotState::FINISH_BLINK && std::string(stopReason)=="GOAL_REACHED" && target==4);
+              assert(goalError()<=POSITION_TOL_MM && travelled>2650 && travelled<3150);
+          };
+          if (scenario=="goal-first-phantom") {
+            // Goal first: the same unavoidable box, but it is a phantom (floor / stuck echo) that
+            // vanishes after the failed plan. Warn, no detour, drive on and finish at GOAL.
+            for (int i=0; i<9000 && state==RobotState::RUN_ROUTE && !rig.has("#AVOID_FAIL,0,"); ++i) rig.tick(false);
+            assert(state==RobotState::RUN_ROUTE && rig.has("#WARN,NO_AVOID_PATH"));
+            rig.world.pop_back();
+            toGoal();
+          } else if (scenario=="goal-first-stale") {
+            // Goal first: the range sensors stop answering mid-run: warn once, finish on odometry.
+            for (int i=0; i<50; ++i) rig.tick(false);
+            rig.rangesOn = false;
+            toGoal();
+            assert(rig.has("#WARN,RANGE_STALE") && rig.log.find("#WARN,RANGE_STALE") == rig.log.rfind("#WARN,RANGE_STALE"));
+          } else if (scenario=="goal-first-hit-bump" || scenario=="goal-first-hit-push" || scenario=="goal-first-hit-near") {
+            // Collision detectors: an accelerometer bump, a wheel held 0.4 s, a box suddenly 70 mm
+            // ahead. Goal first: one #HIT each, the run goes on to GOAL, the map keeps the hit.
+            tune.stallStop = 0;
+            const bool push = scenario=="goal-first-hit-push", near = scenario=="goal-first-hit-near";
+            for (int i=0; i<9000 && station<(near ? 1500 : 1200); ++i) rig.tick(false);
+            assert(state==RobotState::RUN_ROUTE);
+            if (push) for (int i=0; i<40; ++i) rig.tick(false, false, 0);
+            else if (near) {
+                const float d = BodyHalfLength+70;
+                rig.world.push_back({pose.x+d*::cosf(pose.h), pose.y+d*::sinf(pose.h)});
+                for (int i=0; i<25; ++i) rig.tick(false);
+                rig.world.pop_back();  // pushed aside (the rig has no contact physics)
+            } else {
+                accelX = 0.9f; rig.tick(false); rig.tick(false); accelX = 0;
+            }
+            toGoal();
+            for (int i=0; i<70; ++i) rig.tick(false);  // map written to (emulated) flash
+            const MapRecord &m = *storedMap();
+            assert(storedMapValid() && m.hitCount==1 && rig.has("#HIT,1,") && !rig.has("#HIT,2,"));
+            const MapHit &h = m.hits[0];
+            const uint8_t want = push ? HitPush : near ? HitNear : HitBump;
+            std::cout << "hit kinds " << int(h.kinds) << " at (" << h.x << "," << h.y << ") speed " << 4*h.speed4
+                      << " mm/s, box " << int(h.box) << " gap " << int(h.gap) << " mm, which " << int(h.which)
+                      << ", bump " << 0.02f*h.bump << " g\n";
+            assert((h.kinds & want) && h.speed4*4 > 20 && h.t10 > 0 && h.box >= 1 && h.box <= 17);
+            if (push) assert(h.which & 16);
+            if (near) assert(h.which & 6);
+            if (want==HitBump) assert(h.bump*0.02f > 0.8f && m.bumpPeak >= 80);
+            const size_t from = rig.log.size();
+            char b[16]; snprintf(b, sizeof(b), "$MAP"); handleCommand(b);
+            for (int i=0; i<400 && mapDump.active; ++i) rig.tick(false);
+            const std::string dump = rig.log.substr(from);
+            assert(dump.find("#MAP_HIT,1,")!=std::string::npos);
+            if (argc>2) { std::ofstream out(argv[2], std::ios::binary); out << dump; assert(out.good()); }
+            if (argc>3) {
+                std::ofstream out(argv[3], std::ios::binary);
+                out.write(reinterpret_cast<const char*>(hostFlash), sizeof(hostFlash)); assert(out.good());
+            }
+          } else {  // goal-first-miss: knocked 120 mm sideways is a warning, the tracker steers back
+            for (int i=0; i<400 && legPhase!=LegPhase::TRACK; ++i) rig.tick(false);
+            for (int i=0; i<30; ++i) rig.tick(false);
+            pose.x += 120; follow(.01f, rig.now); rig.flush();
+            assert(state==RobotState::RUN_ROUTE && rig.has("#WARN,OFF_PATH"));
+          }
         } else if (scenario=="late") {
             // A box appears 230 mm ahead on leg N2->N3: too close for a smooth detour, must stop.
             for (int i=0; i<9000 && station<1500; ++i) rig.tick(false);
             assert(state==RobotState::RUN_ROUTE);
-            rig.world.push_back({pose.x+230*cosf(pose.h), pose.y+230*sinf(pose.h)});
+            rig.world.push_back({pose.x+230*::cosf(pose.h), pose.y+230*::sinf(pose.h)});
             for (int i=0; i<300 && state==RobotState::RUN_ROUTE; ++i) rig.tick(false);
             for (int i=0; i<60; ++i) rig.tick(false);  // coast after the cut
             std::cout << "stop " << stopReason << ", clearance to box " << rig.minExtra << " mm\n";
@@ -437,6 +738,11 @@ int main(int argc, char **argv) {
             const char *why = "MPU_READ";
             auto status=ImuRead::BusError;
             uint32_t gap=10; float raw=0;
+            if (scenario=="mpu-read") {  // one bad I2C read is skipped, a bus that keeps failing ends the run
+                control(rig.now+10,rig.count[0],rig.count[1],ImuRead::BusError,0,true);
+                assert(state==RobotState::RUN_ROUTE);
+                gap=40;
+            }
             if (scenario=="mpu-stale") { status=ImuRead::NotReady; gap=40; why="MPU_STALE"; }
             if (scenario=="mpu-invalid") { status=ImuRead::NewSample; raw=249; why="MPU_INVALID"; }
             if (scenario=="timeout") { status=ImuRead::NewSample; gap=70; why="CONTROL_TIMEOUT"; }

@@ -133,31 +133,72 @@ def main():
     if not ports:
         print("Khong tim thay cong serial nao.")
         return 1
-    if len(ports) == 1:
-        port = ports[0]["port"]
-        print(f"Cong serial: {port} - {ports[0].get('description', '')}")
+    port = auto_port(ports, bluetooth=env.endswith("_bt"))
+    if port:
+        desc = next((p.get("description", "") for p in ports if p["port"] == port), "")
+        print(f"Cong serial (tu chon): {port} - {desc}")
     else:
-        print("Cac cong COM dang co:")
-        for p in ports:
-            print(f"  {p['port']} - {p.get('description', '')}")
+        print("Cac cong serial dang co:")
+        for index, p in enumerate(ports, start=1):
+            prefix = "" if os.name == "nt" else f"{index}. "
+            print(f"  {prefix}{p['port']} - {p.get('description', '')}")
         port = ask_port(ports)
         if port is None:
             return 0
-    return subprocess.call([pio, "device", "monitor", "-p", port, "-b", baud], cwd=ROOT, env=child_env)
+    # log2file: moi lan doc Serial deu luu ra logs/device-monitor-<ngay-gio>.log (Claude doc file nay de tu sua code)
+    # send_on_enter + echo: typed text is shown and sent as one line on Enter ("$MAP", "$PING"),
+    # LF line end (the firmware accepts \n or \r). Typed lines are echoed but not logged.
+    return subprocess.call([pio, "device", "monitor", "-p", port, "-b", baud, "-f", "send_on_enter",
+                            "-f", "log2file", "--echo", "--eol", "LF"], cwd=ROOT, env=child_env)
+
+
+MAC_PORT = "/dev/cu.usbserial-120"  # USB-UART adapter of this car on the Mac (tu chon khi co)
+BT_PORT = "/dev/cu.HC-05"            # HC-05 da ghep doi trong cai dat Bluetooth cua Mac
+USB_SERIAL = ("usbserial", "usbmodem", "wchusbserial", "slab_usbtouart")
+NOT_BT = ("bluetooth-incoming-port", "debug-console", "wlan-debug")
+
+
+def auto_port(ports, bluetooth=False):
+    """Pick the port without asking. Bluetooth env (*_bt): BT_PORT / the HC-05 port.
+    Otherwise: the only port; on macOS/Linux MAC_PORT if present, else the only USB-serial
+    port, else (no USB cable) BT_PORT. None when it is ambiguous (then ask)."""
+    if len(ports) == 1:
+        return ports[0]["port"]
+    if os.name == "nt":
+        return None
+    names = [p["port"] for p in ports]
+    hc05 = next((n for n in names if n == BT_PORT), None) or \
+        next((n for n in names if "hc-0" in n.lower() or "hc0" in n.lower()), None)
+    if bluetooth and hc05:
+        return hc05
+    if MAC_PORT in names:
+        return MAC_PORT
+    usb = [n for n in names if n.startswith("/dev/cu.") and any(k in n.lower() for k in USB_SERIAL)]
+    if not usb:  # Linux: /dev/ttyUSB*, /dev/ttyACM*
+        usb = [n for n in names if n.startswith(("/dev/ttyUSB", "/dev/ttyACM"))]
+    if len(usb) == 1:
+        return usb[0]
+    return hc05 if not usb else None
 
 
 def ask_port(ports):
-    """Ask for the COM number only: typing 4 selects COM4. Returns None on quit."""
+    """Accept a port name, a Windows COM number, or a Unix list index."""
     names = {p["port"].upper(): p["port"] for p in ports}
+    prompt = ("Nhap so COM (vd: 4 = COM4, q de thoat): " if os.name == "nt"
+              else "Nhap so thu tu hoac ten cong serial (q de thoat): ")
     while True:
         try:
-            choice = input("Nhap so COM (vd: 4 = COM4, q de thoat): ").strip().upper()
+            choice = input(prompt).strip().upper()
         except EOFError:
             return None
         if choice == "Q":
             return None
         if choice.isdigit():
-            choice = f"COM{int(choice)}"
+            number = int(choice)
+            if os.name == "nt":
+                choice = f"COM{number}"
+            elif 1 <= number <= len(ports):
+                return ports[number - 1]["port"]
         if choice in names:
             return names[choice]
         print(f"Khong co {choice}. Chon mot trong: {', '.join(names.values())}")

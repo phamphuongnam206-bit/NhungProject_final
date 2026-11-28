@@ -4,17 +4,14 @@
     {
       "label": "STM32 - Nap code / Serial",
       "type": "process",
-      "command": "${env:USERPROFILE}/.platformio/penv/Scripts/python.exe",
+      "command": "${env:HOME}/.platformio/penv/bin/python",
       "args": [
         "${workspaceFolder}/tools/stm32.py",
         "${input:stm32Action}",
         "${file}"
       ],
-      "osx": {
-        "command": "${env:HOME}/.platformio/penv/bin/python"
-      },
-      "linux": {
-        "command": "${env:HOME}/.platformio/penv/bin/python"
+      "windows": {
+        "command": "${env:USERPROFILE}/.platformio/penv/Scripts/python.exe"
       },
       "options": {
         "cwd": "${workspaceFolder}"
@@ -33,15 +30,12 @@
     {
       "label": "Mo phong - Chay toan bo test",
       "type": "process",
-      "command": "${env:USERPROFILE}/.platformio/penv/Scripts/python.exe",
+      "command": "${env:HOME}/.platformio/penv/bin/python",
       "args": [
         "${workspaceFolder}/tools/run_host_tests.py"
       ],
-      "osx": {
-        "command": "${env:HOME}/.platformio/penv/bin/python"
-      },
-      "linux": {
-        "command": "${env:HOME}/.platformio/penv/bin/python"
+      "windows": {
+        "command": "${env:USERPROFILE}/.platformio/penv/Scripts/python.exe"
       },
       "options": {
         "cwd": "${workspaceFolder}"
@@ -59,17 +53,14 @@
     {
       "label": "Mo phong - Luu log mau",
       "type": "process",
-      "command": "${env:USERPROFILE}/.platformio/penv/Scripts/python.exe",
+      "command": "${env:HOME}/.platformio/penv/bin/python",
       "args": [
         "${workspaceFolder}/tools/run_host_tests.py",
         "--log",
         "${workspaceFolder}/logs/sim"
       ],
-      "osx": {
-        "command": "${env:HOME}/.platformio/penv/bin/python"
-      },
-      "linux": {
-        "command": "${env:HOME}/.platformio/penv/bin/python"
+      "windows": {
+        "command": "${env:USERPROFILE}/.platformio/penv/Scripts/python.exe"
       },
       "options": {
         "cwd": "${workspaceFolder}"
@@ -106,17 +97,14 @@
     {
       "label": "STM32 - Build ban Bluetooth (HC-05 38400)",
       "type": "process",
-      "command": "${env:USERPROFILE}/.platformio/penv/Scripts/pio.exe",
+      "command": "${env:HOME}/.platformio/penv/bin/pio",
       "args": [
         "run",
         "-e",
         "test_static_route_bt"
       ],
-      "osx": {
-        "command": "${env:HOME}/.platformio/penv/bin/pio"
-      },
-      "linux": {
-        "command": "${env:HOME}/.platformio/penv/bin/pio"
+      "windows": {
+        "command": "${env:USERPROFILE}/.platformio/penv/Scripts/pio.exe"
       },
       "options": {
         "cwd": "${workspaceFolder}"
@@ -127,7 +115,7 @@
     {
       "label": "STM32 - Nap ban Bluetooth (HC-05 38400)",
       "type": "process",
-      "command": "${env:USERPROFILE}/.platformio/penv/Scripts/pio.exe",
+      "command": "${env:HOME}/.platformio/penv/bin/pio",
       "args": [
         "run",
         "-e",
@@ -135,11 +123,8 @@
         "-t",
         "upload"
       ],
-      "osx": {
-        "command": "${env:HOME}/.platformio/penv/bin/pio"
-      },
-      "linux": {
-        "command": "${env:HOME}/.platformio/penv/bin/pio"
+      "windows": {
+        "command": "${env:USERPROFILE}/.platformio/penv/Scripts/pio.exe"
       },
       "options": {
         "cwd": "${workspaceFolder}"

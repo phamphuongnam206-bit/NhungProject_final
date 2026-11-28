@@ -37,10 +37,19 @@ const TUNE = [
     {name: 'FILLET_MM',    key: 'filletMm',     def: 150,    lo: 60,     hi: 300},
     {name: 'SAFE_MARGIN',  key: 'safeMarginMm', def: 15,     lo: 0,      hi: 50},
     {name: 'DETECT_MM',    key: 'detectMm',     def: 650,    lo: 250,    hi: 1200},
-    {name: 'GYRO_SCALE',   key: 'gyroScale',    def: 1,      lo: 0.9,    hi: 1.1},
+    {name: 'GYRO_SCALE',   key: 'gyroScale',    def: 1,      lo: 0.8,    hi: 1.25},
     {name: 'START_FIX',    key: 'startFix',     def: 1,      lo: 0,      hi: 1},
     {name: 'RANGE_FIX',    key: 'rangeFix',     def: 1,      lo: 0,      hi: 1},
     {name: 'SYNC_GAIN',    key: 'syncGain',     def: 3,      lo: 0,      hi: 8},
+    {name: 'RANGE_OFS_0',  key: 'rangeOfs0',    def: 0,      lo: -60,    hi: 60},
+    {name: 'RANGE_OFS_1',  key: 'rangeOfs1',    def: 0,      lo: -60,    hi: 60},
+    {name: 'RANGE_OFS_2',  key: 'rangeOfs2',    def: 0,      lo: -60,    hi: 60},
+    {name: 'RANGE_OFS_3',  key: 'rangeOfs3',    def: 0,      lo: -60,    hi: 60},
+    {name: 'FLOOR_MAX_MM', key: 'floorMaxMm',   def: 360,    lo: 0,      hi: 600},
+    {name: 'FLOOR_MARGIN', key: 'floorMarginMm', def: 40,   lo: 10,     hi: 120},
+    {name: 'KICK_PWM_L',   key: 'kickPwmL',     def: 25,     lo: 0,      hi: 40},
+    {name: 'KICK_PWM_R',   key: 'kickPwmR',     def: 0,      lo: 0,      hi: 40},
+    {name: 'STALL_STOP',   key: 'stallStop',    def: 1,      lo: 0,      hi: 1},
 ];
 const defaultTune = () => Object.fromEntries(TUNE.map(p => [p.key, p.def]));
 
@@ -272,7 +281,7 @@ function planAvoid(path, map, id, from, sObs, latObs, passMm, margin) {
 }
 
 // ---- src/test_static_route.cpp: wheels ----
-const RouteKp = [0.018, 0.018], RouteKi = [0.08, 0.08], RoutePwmMax = 85, RouteIntegralMax = 30;
+const RouteKp = [0.04, 0.04], RouteKi = [0.25, 0.25], RoutePwmMax = 255, RouteIntegralMax = 180, RoutePwmRise = 300, RoutePwmFall = 300, RouteLagRate = 120;
 function routeFeedforward(i, dir, magnitude) {
     const cps = [0, 200, 400, 700, 2000], pwmL = [0, 12.5, 16.5, 25.5, 63.5], pwmR = [0, 15.5, 20.5, 29.5, 67.5];
     if (dir < 0) return (i ? 17.5 : 12.0)*bound(magnitude, 0, 200)/200;
@@ -297,7 +306,7 @@ class Wheel {
         if (forward < 0) this.wrong -= forward;
         return now-this.lastPulse < 750 && (now-this.startedAt < 125 || this.wrong < 24);
     }
-    output(ref, index, dt, now) {
+    output(ref, index, dt, now, kick = 0) {
         if (Math.abs(ref) < 5) { this.stop(now); return 0; }
         const sign = ref > 0 ? 1 : -1;
         if (this.direction && this.direction !== sign) {
@@ -311,12 +320,15 @@ class Wheel {
         if (!this.watching) { this.watching = true; this.lastPulse = this.startedAt = now; this.wrong = 0; }
         const error = magnitude - sign*this.cps;
         const ff = routeFeedforward(index, sign, magnitude);
-        const nextI = bound(this.integral + RouteKi[index]*error*dt, -RouteIntegralMax, RouteIntegralMax);
-        const lo = Math.max(0, this.duty-150*dt), hi = Math.min(RoutePwmMax, this.duty+90*dt);
+        let rise = RouteKi[index]*error;  // far from the target: move the learned load fast (firmware RouteLagRate)
+        if (error > 0.3*magnitude || (Math.abs(this.cps) < 30 && error > 0)) rise = Math.max(rise, RouteLagRate);
+        const nextI = bound(this.integral + rise*dt, -RouteIntegralMax, RouteIntegralMax);
+        const lo = Math.max(0, this.duty-RoutePwmFall*dt), hi = Math.min(RoutePwmMax, this.duty+RoutePwmRise*dt);
         const proposed = ff + RouteKp[index]*error + nextI;
         if ((proposed >= lo && proposed <= hi) || (proposed > hi && error < 0) || (proposed < lo && error > 0)) this.integral = nextI;
         this.duty = bound(ff + RouteKp[index]*error + this.integral, lo, hi);
-        this.applied = sign*lround(this.duty);
+        const out = Math.abs(this.cps) < 30 ? Math.max(this.duty, Math.min(kick, RoutePwmMax)) : this.duty;  // breakaway (KICK_PWM), output only
+        this.applied = sign*lround(out);
         return this.applied;
     }
 }
@@ -423,9 +435,13 @@ function fitStart(avg, start, detectMm) {
 // One complete run. opts: {tune, countsPerMm:[l,r], track, random:0|14..17, unknown:[{x,y}],
 // trueCpmErr:[%l,%r], trueTrackErr:%, rangeNoise:mm, seed, maxMs, raycastFrom:'true'|'estimate',
 // t0, events:[{atStation, ahead}] (boxes that appear ahead of the car),
-// trueGyroErr:% (gyro reads this much high), place:{dx, dy, dhDeg} (hand-placement error)}.
+// trueRangeOfs:[mm, mm, mm, mm] (reads long), trueGyroErr:% (gyro reads this much high), place:{dx, dy, dhDeg} (hand-placement error)}.
 function simulate(opts = {}) {
     const tune = Object.assign(defaultTune(), opts.tune || {});
+    const trueRangeOfs = opts.trueRangeOfs || [0, 0, 0, 0];
+    const floorAt = opts.floorAt || [0, 0, 0, 0];
+    const floorMm = [0, 0, 0, 0];
+    const beamFit = MOUNTS.map(() => ({n: 0, sum: 0, sumSq: 0}));
     const CountsPerMm = opts.countsPerMm || [4.5, 4.5], Track = opts.track || 90;
     const MaxCountsPerMm = Math.max(CountsPerMm[0], CountsPerMm[1]);
     const RouteAccel = 700/MaxCountsPerMm, RouteDecel = 900/MaxCountsPerMm, PlanDecel = 0.8*RouteDecel;
@@ -463,6 +479,7 @@ function simulate(opts = {}) {
     let fixedSeen = new Set(), reviewAt = 0;
     const ranges = [0, 1, 2, 3].map(() => ({mm: 0xFFFF, at: 0, sampled: false}));
     const rangeSeenAt = [0, 0, 0, 0];
+    const stuck = {last: [0, 0, 0, 0], rep: [0, 0, 0, 0]};
     // Rig state
     let driven = [0, 0], actualCps = [0, 0], residual = [0, 0], trueV = [0, 0];
     const events = [], trace = [];
@@ -584,8 +601,8 @@ function simulate(opts = {}) {
         const peak = Math.max(Math.abs((request.v-halfDiff)*CountsPerMm[0]), Math.abs((request.v+halfDiff)*CountsPerMm[1]));
         if (peak > cap) { request.v *= cap/peak; request.w *= cap/peak; }
         const diff = 0.5*Track*request.w;
-        const left = wheels[0].output((request.v-diff)*CountsPerMm[0], 0, dt, now);
-        const right = wheels[1].output((request.v+diff)*CountsPerMm[1], 1, dt, now);
+        const left = wheels[0].output((request.v-diff)*CountsPerMm[0], 0, dt, now, tune.kickPwmL);
+        const right = wheels[1].output((request.v+diff)*CountsPerMm[1], 1, dt, now, tune.kickPwmR);
         driven = (!left && !right) ? [0, 0] : [left, right];
     }
     function announce(o, now) {
@@ -624,24 +641,54 @@ function simulate(opts = {}) {
             return;
         }
     }
+    function learnFloor(p, avg) {
+        for (let i = 0; i < 4; ++i) {
+            floorMm[i] = 0;
+            const m = avg[i];
+            if (!Number.isFinite(m)) continue; // Fewer than six START samples.
+            const expected = expectBeam(p, i, tune.detectMm);
+            const box = expected && Math.abs(m - expected.t) <= 25;
+            if (m <= tune.floorMaxMm && !box) floorMm[i] = m;
+        }
+    }
+    function floorEcho(i, mm) {
+        const f = floorMm[i];
+        if (f <= 0 || mm > tune.floorMaxMm || mm < f - tune.floorMarginMm) return false;
+        floorMm[i] = f + 0.03*(mm - f);
+        return true;
+    }
     function scanRanges(now) {
         for (let i = 0; i < 4 && state === 'RUN_ROUTE'; ++i) {
             const r = ranges[i];
             if (!(r.sampled && now-r.at <= 100)) { fault('RANGE_STALE', now); return; }
             if (r.at === rangeSeenAt[i]) continue;
             rangeSeenAt[i] = r.at;
-            if (r.mm === 0xFFFF || r.mm > tune.detectMm) continue;
+            if (r.mm === 0xFFFF) continue;
+            // localize.h stuckReading: the 3rd identical raw reading in a row is dropped
+            if (r.mm === stuck.last[i]) stuck.rep[i] = Math.min(255, stuck.rep[i]+1); else { stuck.last[i] = r.mm; stuck.rep[i] = 1; }
+            if (stuck.rep[i] >= 3) continue;
+            const mm = r.mm - tune['rangeOfs'+i];
+            if (mm > tune.detectMm || floorEcho(i, mm)) continue;
             const p = sampleOrigin(r.at), m = MOUNTS[i];
             const c = Math.cos(p.h), sn = Math.sin(p.h), dx = Math.cos(p.h+m.yaw), dy = Math.sin(p.h+m.yaw);
-            const hx = p.x + m.forward*c - m.left*sn + r.mm*dx, hy = p.y + m.forward*sn + m.left*c + r.mm*dy;
+            const hx = p.x + m.forward*c - m.left*sn + mm*dx, hy = p.y + m.forward*sn + m.left*c + mm*dy;
             const inside = hx >= -30 && hy >= -30 && hx <= MAP.width+30 && hy <= MAP.height+30;
             const seen = obstacles.classify(hx, hy, dx, dy, now);
             const v = Math.max(0, 0.5*(speed(0)+speed(1)));
             const known = inside && (seen.kind === 'F' || seen.kind === 'R');
             const stopMm = known ? HardStopMm : HardStopMm + v*v/(2*CoastDecelMm) + v*0.06;
-            if ((i === 1 || i === 2) && r.mm < stopMm) { fault('OBSTACLE_STOP', now); return; }
+            if ((i === 1 || i === 2) && mm < stopMm) { fault('OBSTACLE_STOP', now); return; }
             if (!inside) continue;
-            if (seen.kind === 'F') { if (tune.rangeFix > 0.5) fixFromBeam(p, i, r.mm, seen.id); if (!fixedSeen.has(seen.id)) { fixedSeen.add(seen.id); announce(seen, now); } continue; }
+            if (seen.kind === 'F') {
+                const x = expectBeam(p, i, tune.detectMm);
+                if (x && MAP.fixed[x.box].id === seen.id) {
+                    const e = mm - x.t, fit = beamFit[i];
+                    if (Math.abs(e) <= 60) { fit.n++; fit.sum += e; fit.sumSq += e*e; }
+                }
+                if (tune.rangeFix > 0.5) fixFromBeam(p, i, mm, seen.id);
+                if (!fixedSeen.has(seen.id)) { fixedSeen.add(seen.id); announce(seen, now); }
+                continue;
+            }
             const o = obstacles.note(seen, hx, hy, now);
             if (o) announce(o, now);
             if (obstacles.overflow) { ev(now, 'AVOID_FAIL', {id: 0, reason: 'MAP_FULL'}); fault('OBSTACLE_MAP_FULL', now); return; }
@@ -652,7 +699,7 @@ function simulate(opts = {}) {
         if (state !== 'RUN_ROUTE') return;
         for (let i = 0; i < 2; ++i) {
             if (Math.abs(ticks[i]) > 8 + 8000*dt) { fault('ENCODER_JUMP', now); return; }
-            if (!wheels[i].observe(ticks[i], dt, now)) { fault(i ? 'WHEEL_R_STALL_DIR' : 'WHEEL_L_STALL_DIR', now); return; }
+            if (!wheels[i].observe(ticks[i], dt, now) && tune.stallStop > 0.5) { fault(i ? 'WHEEL_R_STALL_DIR' : 'WHEEL_L_STALL_DIR', now); return; }
         }
         encoderTurn += (ticks[1]/CountsPerMm[1]-ticks[0]/CountsPerMm[0])/Track;
         gyroTurn += (yawRate+lastRate)*0.5*dt;
@@ -691,7 +738,9 @@ function simulate(opts = {}) {
             const ox = src.x + m.forward*c - m.left*s, oy = src.y + m.forward*s + m.left*c;
             let best = 1e9;
             for (const b of world) { const t = rayBox(ox, oy, dx, dy, b); if (t >= 0) best = Math.min(best, t); }
+            if (floorAt[i] > 0) best = Math.min(best, floorAt[i] + 8*Math.sin(0.0013*now + 1.7*i));
             if (noise && best < 1e9) best += noise()*opts.rangeNoise;
+            if (best < 1e9) best += trueRangeOfs[i];
             ranges[i] = {mm: best <= 1200 ? lround(Math.max(best, 1)) : 0xFFFF, at: now, sampled: true};
         }
     }
@@ -715,14 +764,20 @@ function simulate(opts = {}) {
     const sum = [0, 0, 0, 0], cnt = [0, 0, 0, 0];
     for (let t = t0-1500; t <= t0; t += 10) {
         injectRanges(t);
-        for (let i = 0; i < 4; ++i) if (ranges[i].at === t && ranges[i].mm !== 0xFFFF && ranges[i].mm <= tune.detectMm) {
-            sum[i] += ranges[i].mm; if (++cnt[i] >= 32) { sum[i] *= 0.5; cnt[i] = 16; }
+        for (let i = 0; i < 4; ++i) if (ranges[i].at === t && ranges[i].mm !== 0xFFFF) {
+            const mm = ranges[i].mm - tune['rangeOfs'+i];
+            if (mm > tune.detectMm) continue;
+            sum[i] += mm; if (++cnt[i] >= 32) { sum[i] *= 0.5; cnt[i] = 16; }
         }
     }
-    const place = tune.startFix > 0.5 ? fitStart(sum.map((v, i) => cnt[i] >= 6 ? v/cnt[i] : NaN), StartPose, tune.detectMm)
+    const avg = sum.map((v, i) => cnt[i] >= 6 ? v/cnt[i] : NaN);
+    const place = tune.startFix > 0.5 ? fitStart(avg, StartPose, tune.detectMm)
                                       : {pose: StartPose, status: 'OFF', used: 0, rms: 0};
     pose = Object.assign({}, place.pose);
+    learnFloor(place.pose, avg);
+    const floor = floorMm.slice();
     ev(t0, 'START_POSE', {status: place.status, dx: pose.x-StartPose.x, dy: pose.y-StartPose.y, dhDeg: wrap(pose.h-StartPose.h)/Rad, used: place.used, rms: place.rms});
+    ev(t0, 'FLOOR', {floor: floor.slice()});
     for (let i = 0; i < 4; ++i) rangeSeenAt[i] = ranges[i].at;
     runAt = legPhaseAt = lastProgressAt = compareAt = lastLogAt = reviewAt = now;
     rememberPose(now);
@@ -757,7 +812,7 @@ function simulate(opts = {}) {
         const ph = legPhase === 'TRACK' && avoiding(station) ? 'AVOID' : legPhase;
         trace.push([now-runAt, truth.x, truth.y, truth.h, pose.x, pose.y, pose.h, request.v, station, offsetNow, cross,
                     angleError, wheels[0].targetCps, wheels[1].targetCps, wheels[0].cps, wheels[1].cps, PH[ph],
-                    ...ranges.map(r => r.mm === 0xFFFF ? -1 : r.mm)]);
+                    ...ranges.map((r, i) => r.mm === 0xFFFF ? -1 : r.mm - tune['rangeOfs'+i])]);
         if (state !== 'RUN_ROUTE' && Math.abs(tv) < 0.5) break;  // finished or faulted, and stopped
     }
     if (state === 'RUN_ROUTE') fault('SIM_TIMEOUT', now);
@@ -766,6 +821,8 @@ function simulate(opts = {}) {
         path: path.seg.map(g => Object.assign({}, g)), nodeS: path.nodeS.slice(), pathLength: path.length,
         world, trace, events,
         result: {
+            floor,
+            beamFit: beamFit.map(({n, sum, sumSq}) => ({n, mean: n ? sum/n : 0, rms: n ? Math.sqrt(sumSq/n) : 0})),
             reason: stopReason, ok: stopReason === 'GOAL_REACHED', timeMs: endT === undefined ? now-runAt : endT,
             distance: travelled, goalErrorEst: hypot(pose.x-MAP.goal.x, pose.y-MAP.goal.y),
             goalErrorTrue: hypot(truth.x-MAP.goal.x, truth.y-MAP.goal.y), maxCross, minBodyGap: minGap,
@@ -774,7 +831,7 @@ function simulate(opts = {}) {
     };
 }
 
-const api = {MAP, TUNE, defaultTune, simulate, Path, footprintGap, shiftedCurv, MOUNTS, Rad, BodyHalfLength, BodyHalfWidth, BoxHalf};
+const api = {MAP, TUNE, defaultTune, simulate, Path, footprintGap, shiftedCurv, MOUNTS, castFixed, beamFrom, expectBeam, Rad, BodyHalfLength, BodyHalfWidth, BoxHalf};
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 root.SaBanSim = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

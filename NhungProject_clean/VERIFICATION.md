@@ -1,5 +1,17 @@
 # Kiểm tra thực hiện (2026-11-28)
 
+## Cập nhật: lọc tiếng vọng sàn (2026-11-28, macOS)
+- Xe thật, sa bàn trống: 4 VL53 đều thấy sàn ở ~150–280 mm. Rig C++ mô phỏng sàn (min(hộp, sàn ± 8 mm rung)).
+- Test C++: **40/40 đạt** ở 400 và 700 CPS. Mới: `floor` (sàn 150/152/195/268 mm → về đích, không vật giả, không né), `floor-late` (hộp thật gần hơn sàn → dừng `NO_AVOID_PATH`, cách hộp 161 mm), `floor-off` (tắt lọc → vật giả, dừng `NO_AVOID_PATH`). Lộ trình không đổi.
+- Map dời sang trang 62–63 (0x0800F800) để có chỗ cho code: Flash 63 020 / 63 488 B, RAM 8 624 B.
+
+## Cập nhật: map trong flash + offset VL53 (2026-11-28, macOS)
+- Test C++ (Apple clang 17, `-Wall` không cảnh báo): **37/37 đạt** ở 400 và 700 CPS. Kịch bản mới: `map` (lưu sau khi dừng → `$MAP` dump đủ 91 điểm, hỏng 1 byte thì bị từ chối), `range-ofs-raw` (cảm biến 2 đọc dư 23 mm → `#BEAM_FIT` đo được 23,0 mm, các cảm biến khác 0), `range-ofs` (bù `RANGE_OFS_2=23` → 0,0 mm). `commands` thêm `$MAP`, `$RANGE`, `RANGE_OFS`, `#ERR,SAVING`. Lộ trình không đổi (36 350 ms / 23 210 ms).
+- Web↔C++ (`check_sim.js`, chạy bằng JavaScriptCore vì máy không có Node): **20/20 đạt**, gồm 3 check offset mới (22,9 mm → −0,1 mm). Dump `$MAP` do C++ sinh được `uart.js` đọc đủ.
+- Build STM32: `test_static_route` và `_bt` đều được, Flash 62 112 / 62 464 B (lúc đó giới hạn 61 KB), RAM 8 584 B (41,9%).
+- Chưa thử trên chip thật: ghi flash bằng HAL, thời gian dừng CPU khi ghi, đọc map qua UART thật.
+
+
 Phạm vi: lộ trình ôm cua + né vật cản, tham số chỉnh lúc chạy qua UART/Bluetooth, sa bàn web.
 Tái hiện toàn bộ: `python tools/run_host_tests.py` (hoặc `/kiem-tra` trong Claude Code).
 

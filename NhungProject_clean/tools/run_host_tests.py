@@ -14,7 +14,10 @@ import tempfile
 SCENARIOS = """commands obstacle-map clearance route wrap random14 random15 random16
 random17 block block-center late range-stale manual stall-left stall-right wrong-dir
 mpu-read mpu-stale mpu-invalid timeout mpu-frozen encoder-jump miss goal coast
-init-bias init-systick uart place drift drift-nofix motor motor-nosync""".split()
+init-bias init-systick uart place drift drift-nofix motor motor-nosync
+map range-ofs range-ofs-raw floor floor-late floor-off auto-start early-press stall-ignored stuck-257
+stiction goal-first-phantom goal-first-stale goal-first-miss floor-load
+goal-first-hit-bump goal-first-hit-push goal-first-hit-near""".split()
 
 
 def find_gpp():
